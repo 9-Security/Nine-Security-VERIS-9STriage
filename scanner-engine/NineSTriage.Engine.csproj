@@ -10,6 +10,10 @@
     <!-- Windows-only APIs (Process, Registry, P/Invoke) -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
+  <PropertyGroup>
+    <!-- The scanner usually runs elevated: do not let DOTNET_STARTUP_HOOKS load foreign code into it. -->
+    <StartupHookSupport>false</StartupHookSupport>
+  </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.4.0" />
     <PackageReference Include="System.Diagnostics.EventLog" Version="8.0.0" />

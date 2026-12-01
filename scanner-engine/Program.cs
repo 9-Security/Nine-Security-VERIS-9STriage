@@ -55,14 +55,15 @@ internal static class Program
             return 1;
         }
         var licObs = licenseStatus.Value.ObservationWindowSec;
-        if (parsed.ObservationWindowSeconds > 0 && licObs > 0 && parsed.ObservationWindowSeconds != licObs)
+        // The signed window is the policy, including 0: the CLI may restate it but never widen it.
+        if (parsed.ObservationWindowSeconds > 0 && parsed.ObservationWindowSeconds != licObs)
         {
             Console.Error.WriteLine(
                 $"Error: requested --observation-window-sec '{parsed.ObservationWindowSeconds}' mismatches signed VERIS token window '{licObs}'.");
             return 1;
         }
-        var effObservationSec = ResolveObservationWindow(parsed.ObservationWindowSeconds, profile, licObs);
-        var timeBudgetMs = ResolveTimeBudgetMs(profile);
+        var effObservationSec = ResolveObservationWindow(licObs);
+        var totalBudgetMs = Probes.ScanBudget.TotalBudgetMs(profile);
 
         var result = await ScanRunner.RunAsync(new ScanRunnerOptions
         {
@@ -74,7 +75,8 @@ internal static class Program
             CollectionProfile = profile,
             ObservationWindowSeconds = effObservationSec,
             ObservationIntervalSeconds = parsed.ObservationIntervalSeconds,
-            TimeBudgetMsPerModule = timeBudgetMs,
+            TotalBudgetMs = totalBudgetMs,
+            ManifestHmacKey = licenseStatus.Value.ManifestHmacKey,
         }).ConfigureAwait(false);
 
         if (result.ExitCode != 0)
@@ -95,7 +97,28 @@ internal static class Program
             Console.WriteLine($"endpoint_report.md: {result.ReportPath}");
         if (!string.IsNullOrWhiteSpace(result.ZipPath))
             Console.WriteLine($"zip: {result.ZipPath}");
+
+        if (parsed.AutoSubmit)
+            return await SubmitResultAsync(parsed, result.ZipPath).ConfigureAwait(false);
         return 0;
+    }
+
+    /// <summary>Upload the result package. The package stays on disk either way; a failure is exit code 3.</summary>
+    private static async Task<int> SubmitResultAsync(CliOptions parsed, string? zipPath)
+    {
+        if (string.IsNullOrWhiteSpace(zipPath) || !File.Exists(zipPath))
+        {
+            Console.Error.WriteLine("Error: --auto-submit found no result package to upload.");
+            return 3;
+        }
+        var (ok, detail) = await Submission.PackageSubmitter.SubmitAsync(parsed.SubmitUrl!, parsed.SubmissionToken!, zipPath).ConfigureAwait(false);
+        if (ok)
+        {
+            Console.WriteLine($"submitted: {detail}");
+            return 0;
+        }
+        Console.Error.WriteLine($"Error: upload to Central failed ({detail}). The result package is kept at {zipPath}.");
+        return 3;
     }
 
     private static CliOptions ParseArgs(string[] args)
@@ -132,6 +155,22 @@ internal static class Program
                 case "--license-status":
                     options.PrintLicenseStatus = true;
                     break;
+                case "--submit-url":
+                    if (!TryReadValue(args, ref i, out var submitUrl) ||
+                        !Uri.TryCreate(submitUrl, UriKind.Absolute, out var submitUri) ||
+                        (submitUri.Scheme != Uri.UriSchemeHttps && submitUri.Scheme != Uri.UriSchemeHttp))
+                        return CliOptions.Fail("Error: --submit-url requires an http(s) URL.");
+                    options.SubmitUrl = submitUrl;
+                    break;
+                case "--submission-token":
+                    if (!TryReadValue(args, ref i, out var submissionToken) || string.IsNullOrWhiteSpace(submissionToken))
+                        return CliOptions.Fail("Error: --submission-token requires a token.");
+                    options.SubmissionToken = submissionToken;
+                    break;
+                case "--auto-submit":
+                    options.AutoSubmit = true;
+                    options.CreateZip = true; // the package is what gets uploaded
+                    break;
                 case "--observation-window-sec":
                     if (!TryReadValue(args, ref i, out var windowSecRaw) || !int.TryParse(windowSecRaw, out var windowSec) || windowSec < 0)
                         return CliOptions.Fail("Error: --observation-window-sec requires non-negative integer seconds.");
@@ -155,6 +194,8 @@ internal static class Program
             }
         }
 
+        if (options.AutoSubmit && (string.IsNullOrWhiteSpace(options.SubmitUrl) || string.IsNullOrWhiteSpace(options.SubmissionToken)))
+            return CliOptions.Fail("Error: --auto-submit requires --submit-url and --submission-token.");
         return options;
     }
 
@@ -174,36 +215,16 @@ internal static class Program
         return LicenseProvider.ResolveLicensePath();
     }
 
-    private static int ResolveObservationWindow(int cliOverride, string profile, int licenseObservationSec)
+    /// <summary>
+    /// A signed token is mandatory here, and its window is authoritative in both directions: the scanner must not
+    /// downgrade it, and neither the CLI nor a profile default may add observation the token did not grant (a window
+    /// of 0 means none). Central always signs the effective window for the profile.
+    /// </summary>
+    private static int ResolveObservationWindow(int licenseObservationSec)
     {
         if (licenseObservationSec > 0)
-        {
-            // Signed token window is authoritative: scanner must not silently downgrade it.
-            return Math.Clamp(licenseObservationSec, 0, 600);
-        }
-
-        if (cliOverride > 0)
-            return Math.Min(cliOverride, 600);
-
-        profile = profile.Trim().ToLowerInvariant();
-        return profile switch
-        {
-            "observe" => Math.Min(Math.Max(licenseObservationSec, 120), 600),
-            "escalated" => Math.Min(Math.Max(licenseObservationSec, 240), 600),
-            _ => 0,
-        };
-    }
-
-    /// <summary>Per-collector approximate wall-clock budget (-1 leaves unlimited).</summary>
-    private static long? ResolveTimeBudgetMs(string profile)
-    {
-        profile = profile.Trim().ToLowerInvariant();
-        return profile switch
-        {
-            "escalated" => 120_000L,
-            "observe" => 85_000L,
-            _ => 60_000L,
-        };
+            return Math.Clamp(licenseObservationSec, 0, 600); // exact form is asserted by scripts/verify_full_optimization.py
+        return 0;
     }
 
     private static string? ResolveZipPath(string outputDir, CliOptions options)
@@ -225,9 +246,12 @@ internal static class Program
         Console.WriteLine("  --zip-only              Keep only zip package in output directory.");
         Console.WriteLine("  --license <path>        Required VERIS token file for execution.");
         Console.WriteLine("  --license-status        Print validated license mode and exit.");
-        Console.WriteLine("  --observation-window-sec <n>   Optional bounded pseudo-live observation window (0-600 sec, default 0).");
+        Console.WriteLine("  --observation-window-sec <n>   Must match the signed VERIS token window if given (the token decides, 0-600 sec).");
         Console.WriteLine("  --observation-interval-sec <n> Sampling interval for observation window (>=5 sec, default 15).");
-        Console.WriteLine("  --profile <fast|observe|escalated> Bounded triage collection profile (default fast). Overrides observation window defaults unless --observation-window-sec set.");
+        Console.WriteLine("  --profile <fast|observe|escalated> Must match the signed VERIS token profile if given.");
+        Console.WriteLine("  --submit-url <url>      Central upload address (with --submission-token and --auto-submit).");
+        Console.WriteLine("  --submission-token <t>  Submission token; a deployment token serves many hosts.");
+        Console.WriteLine("  --auto-submit           Upload the result package to Central; the package stays on disk if that fails (exit 3).");
         Console.WriteLine("  --help, -h              Show this message.");
         Console.WriteLine("  Environment: VERIS_LICENSE_PATH");
         Console.WriteLine($"  Default output dir when omitted: .\\{DefaultOutputDir}");
@@ -246,6 +270,9 @@ internal static class Program
         public int ObservationWindowSeconds { get; set; }
         public int ObservationIntervalSeconds { get; set; } = 15;
         public string? CollectionProfile { get; set; }
+        public string? SubmitUrl { get; set; }
+        public string? SubmissionToken { get; set; }
+        public bool AutoSubmit { get; set; }
 
         public static CliOptions Fail(string errorMessage) => new() { ErrorMessage = errorMessage };
     }

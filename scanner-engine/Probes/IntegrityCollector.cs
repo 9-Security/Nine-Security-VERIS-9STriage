@@ -16,7 +16,7 @@ public sealed class IntegrityCollector : ICollector
         if (!OperatingSystem.IsWindows())
             return CollectResult.Fail("Integrity collector is Windows-only.", "api_not_supported");
 
-        var sysRoot = Environment.GetEnvironmentVariable("SystemRoot");
+        var sysRoot = Environment.GetFolderPath(Environment.SpecialFolder.Windows); // known folder, not the user-controllable %SystemRoot%
         if (string.IsNullOrEmpty(sysRoot))
             return CollectResult.Ok();
 

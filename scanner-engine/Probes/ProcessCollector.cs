@@ -14,29 +14,44 @@ public sealed class ProcessCollector : ICollector
         if (!OperatingSystem.IsWindows())
             return CollectResult.Fail("Process collector is Windows-only.", "api_not_supported");
 
+        var deadline = CollectorDeadline.Start(remainingMs);
         try
         {
-            var processMetadata = BuildProcessMetadataSnapshot();
+            var processMetadata = BuildProcessMetadataSnapshot(deadline, cancellationToken, out var metadataDegraded);
             var processes = Process.GetProcesses();
             int seq = 0;
+            var timeBudgetHit = false;
             var processRecordsForTimestamp = new List<(int Pid, int ParentPid, string CreationUtc, string Name)>();
-            foreach (var proc in processes)
+            try
             {
-                if (remainingMs >= 0 && seq > 0 && seq % 50 == 0)
+                foreach (var proc in processes)
+                {
                     cancellationToken.ThrowIfCancellationRequested();
-                try
-                {
-                    EmitProcessEnumerated(sink, proc, processMetadata, ref seq, processRecordsForTimestamp);
-                }
-                catch (InvalidOperationException) { }
-                catch (System.ComponentModel.Win32Exception) { }
-                finally
-                {
-                    proc.Dispose();
+                    if (deadline.IsNear())
+                    {
+                        timeBudgetHit = true;
+                        break;
+                    }
+                    try
+                    {
+                        EmitProcessEnumerated(sink, proc, processMetadata, ref seq, processRecordsForTimestamp);
+                    }
+                    catch (InvalidOperationException) { }
+                    catch (System.ComponentModel.Win32Exception) { }
                 }
             }
+            finally
+            {
+                // Dispose every handle, including processes skipped after an early break.
+                foreach (var proc in processes)
+                    proc.Dispose();
+            }
             EmitTimestampInconsistencies(sink, processRecordsForTimestamp);
-            return CollectResult.Ok();
+
+            var reasons = new List<string>();
+            if (metadataDegraded) reasons.Add("metadata_enrichment_truncated");
+            if (timeBudgetHit) reasons.Add("time_budget");
+            return reasons.Count > 0 ? CollectResult.Partial(string.Join(",", reasons)) : CollectResult.Ok();
         }
         catch (Exception ex)
         {
@@ -71,7 +86,9 @@ public sealed class ProcessCollector : ICollector
         int? parentPid = null;
         if (OperatingSystem.IsWindows())
         {
-            parentPid = Win32Helper.GetParentProcessId(proc.Id);
+            parentPid = processMetadata.TryGetValue(proc.Id, out var snapMeta) && snapMeta.ParentPid > 0
+                ? snapMeta.ParentPid
+                : Win32Helper.GetParentProcessId(proc.Id);
             if (parentPid.HasValue)
                 details["parent_pid"] = parentPid.Value;
         }
@@ -89,14 +106,16 @@ public sealed class ProcessCollector : ICollector
             if (!string.IsNullOrWhiteSpace(currentMeta.TokenElevation))
                 details["token_elevation"] = currentMeta.TokenElevation;
 
-            var processContext = BuildProcessContext(parentPid, processMetadata);
+            var processContext = BuildProcessContext(proc.Id, parentPid, processMetadata);
+            if (processContext.Remove("parent_pid_reused"))
+                details["parent_pid_reused"] = true;
             if (processContext.Count > 0)
                 details["process_context"] = processContext;
         }
         details["process_role_hint"] = "unknown";
         details["image_path"] = imagePath ?? "";
 
-        var enrichment = ProcessEnrichment.Build(name, imagePath, details.TryGetValue("command_line", out var cmdObj) ? cmdObj?.ToString() : null);
+        var enrichment = ProcessEnrichment.Build(name, imagePath);
         details["process_enrichment"] = ProcessEnrichment.ToDetailsDictionary(enrichment);
         var identity = ProcessEnrichment.BuildIdentityDetails(imagePath);
         if (identity.Count > 0)
@@ -109,27 +128,54 @@ public sealed class ProcessCollector : ICollector
             "process_enumerated", details, 1.0, "low", "Process enumerated.", null);
     }
 
-    private static Dictionary<string, object?> BuildProcessContext(int? parentPid, Dictionary<int, ProcessMetadata> processMetadata)
+    /// <summary>
+    /// Parent/grandparent refs. Windows records the parent only as a PID; once the parent exits, that PID can be
+    /// reused by an unrelated, younger process. A "parent" created after its child is therefore a reused PID, not
+    /// the real parent, and is not attached (the caller gets a <c>parent_pid_reused</c> marker instead).
+    /// </summary>
+    private static Dictionary<string, object?> BuildProcessContext(int childPid, int? parentPid, Dictionary<int, ProcessMetadata> processMetadata)
     {
         var context = new Dictionary<string, object?>();
         if (!parentPid.HasValue || parentPid.Value <= 0)
             return context;
+
+        if (IsReusedParentPid(childPid, parentPid.Value, processMetadata))
+        {
+            context["parent_pid_reused"] = true;
+            return context;
+        }
 
         if (!TryBuildProcessRef(parentPid.Value, processMetadata, out var parentRef))
             return context;
 
         context["parent"] = parentRef;
 
-        if (parentRef.TryGetValue("pid", out var parentPidValue) &&
-            parentPidValue is int parentInt &&
-            processMetadata.TryGetValue(parentInt, out var parentMeta) &&
+        if (processMetadata.TryGetValue(parentPid.Value, out var parentMeta) &&
             parentMeta.ParentPid > 0 &&
+            !IsReusedParentPid(parentPid.Value, parentMeta.ParentPid, processMetadata) &&
             TryBuildProcessRef(parentMeta.ParentPid, processMetadata, out var grandparentRef))
         {
             context["grandparent"] = grandparentRef;
         }
 
         return context;
+    }
+
+    private static bool IsReusedParentPid(int childPid, int parentPid, Dictionary<int, ProcessMetadata> processMetadata) =>
+        processMetadata.TryGetValue(childPid, out var child) && child.CreationUtc is { } childCreated &&
+        processMetadata.TryGetValue(parentPid, out var parent) && parent.CreationUtc is { } parentCreated &&
+        parentCreated > childCreated;
+
+    private static DateTime? ParseWmiDate(object? value)
+    {
+        try
+        {
+            return value is string s && s.Length > 0 ? ManagementDateTimeConverter.ToDateTime(s).ToUniversalTime() : null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static bool TryBuildProcessRef(int pid, Dictionary<int, ProcessMetadata> processMetadata, out Dictionary<string, object?> processRef)
@@ -163,35 +209,61 @@ public sealed class ProcessCollector : ICollector
         return processRef.Count > 1;
     }
 
-    private static Dictionary<int, ProcessMetadata> BuildProcessMetadataSnapshot()
+    /// <summary>Budget share after which the slow per-process calls (GetOwner, IsWow64Process, token) stop.</summary>
+    private const double MetadataEnrichmentBudgetFraction = 0.4;
+    /// <summary>Budget share after which the snapshot stops entirely, leaving time to emit process evidence.</summary>
+    private const double MetadataSnapshotBudgetFraction = 0.6;
+
+    /// <summary>
+    /// WMI snapshot. GetOwner / IsWow64Process / token queries are the slow part: past
+    /// <see cref="MetadataEnrichmentBudgetFraction"/> they are skipped (cheap WMI fields are still recorded), and past
+    /// <see cref="MetadataSnapshotBudgetFraction"/> the snapshot stops. Either sets <paramref name="degraded"/>.
+    /// </summary>
+    private static Dictionary<int, ProcessMetadata> BuildProcessMetadataSnapshot(CollectorDeadline deadline, CancellationToken ct, out bool degraded)
     {
+        degraded = false;
         var snapshot = new Dictionary<int, ProcessMetadata>();
         try
         {
-            using var searcher = new ManagementObjectSearcher("SELECT ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,SessionId FROM Win32_Process");
+            using var searcher = new ManagementObjectSearcher("SELECT ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,SessionId,CreationDate FROM Win32_Process");
             using var results = searcher.Get();
             foreach (ManagementObject obj in results)
             {
+                ct.ThrowIfCancellationRequested();
+                if (deadline.HasUsedFraction(MetadataSnapshotBudgetFraction) || deadline.IsNear())
+                {
+                    degraded = true;
+                    break;
+                }
                 var pid = ToInt(obj["ProcessId"]);
                 if (!pid.HasValue || pid.Value <= 0)
                     continue;
 
+                var enrich = !deadline.HasUsedFraction(MetadataEnrichmentBudgetFraction);
+                if (!enrich)
+                    degraded = true;
                 snapshot[pid.Value] = new ProcessMetadata
                 {
                     ParentPid = ToInt(obj["ParentProcessId"]) ?? 0,
+                    CreationUtc = ParseWmiDate(obj["CreationDate"]),
                     Name = TruncateForEvidence(obj["Name"]?.ToString(), 80) ?? "unknown",
                     Path = TruncateForEvidence(obj["ExecutablePath"]?.ToString(), 180),
                     CommandLine = TruncateForEvidence(obj["CommandLine"]?.ToString(), 256),
                     SessionId = ToInt(obj["SessionId"]),
-                    Owner = TruncateForEvidence(BuildOwner(obj), 96),
-                    ExecutableArchitecture = GetProcessArchitecture(pid.Value),
-                    TokenElevation = GetTokenElevation(pid.Value)
+                    Owner = enrich ? TruncateForEvidence(BuildOwner(obj), 96) : null,
+                    ExecutableArchitecture = enrich ? GetProcessArchitecture(pid.Value) : null,
+                    TokenElevation = enrich ? GetTokenElevation(pid.Value) : null
                 };
             }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch
         {
             // Graceful degrade: process enumeration remains valid without enrichment.
+            degraded = true;
         }
 
         return snapshot;
@@ -302,6 +374,7 @@ public sealed class ProcessCollector : ICollector
     private sealed class ProcessMetadata
     {
         public int ParentPid { get; init; }
+        public DateTime? CreationUtc { get; init; }
         public string Name { get; init; } = "unknown";
         public string? Path { get; init; }
         public string? CommandLine { get; init; }
@@ -311,7 +384,11 @@ public sealed class ProcessCollector : ICollector
         public string? TokenElevation { get; init; }
     }
 
-    /// <summary>Emit timestamp_inconsistency (artefact) when child process creation time is before parent. Aligns with C++ process.cpp and SCANNER_COLLECTION_SPEC §5.</summary>
+    /// <summary>
+    /// Emit timestamp_inconsistency when a process is older than the process now holding its parent PID.
+    /// On Windows this is the normal signature of parent-PID reuse (the real parent exited), not an impossible
+    /// timestamp, so it is low severity context rather than an anomaly.
+    /// </summary>
     private static void EmitTimestampInconsistencies(
         IEvidenceSink sink,
         List<(int Pid, int ParentPid, string CreationUtc, string Name)> records)
@@ -333,7 +410,7 @@ public sealed class ProcessCollector : ICollector
             tsSeq++;
             var details = new Dictionary<string, object?>
             {
-                ["reason"] = "child_before_parent",
+                ["reason"] = "parent_pid_reused",
                 ["child_pid"] = r.Pid,
                 ["parent_pid"] = r.ParentPid,
                 ["child_creation_utc"] = r.CreationUtc,
@@ -341,8 +418,8 @@ public sealed class ProcessCollector : ICollector
             };
             var evidenceId = $"process-ts-{r.Pid}-{tsSeq}";
             sink.AddEvidence(evidenceId, "artefact", "process", r.Pid, r.Name, null,
-                "timestamp_inconsistency", details, 0.7, "medium",
-                "Process creation time before parent (impossible timestamp).", null);
+                "timestamp_inconsistency", details, 0.3, "low",
+                "Process is older than the current holder of its parent PID: the original parent exited and the PID was reused.", null);
         }
     }
 }
@@ -383,6 +460,30 @@ internal static class Win32Helper
         public uint dwFlags;
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
         public string szExeFile;
+    }
+
+    /// <summary>All PIDs from a Toolhelp32 snapshot (an enumeration path independent of NtQuerySystemInformation/WMI).</summary>
+    public static HashSet<int>? SnapshotProcessIds()
+    {
+        var hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (hSnap == IntPtr.Zero || hSnap == new IntPtr(-1))
+            return null;
+        try
+        {
+            var pids = new HashSet<int>();
+            var pe = new ProcessEntry32 { dwSize = (uint)Marshal.SizeOf<ProcessEntry32>() };
+            if (!Process32First(hSnap, ref pe))
+                return null; // a failed walk is "source unavailable", not "no processes"
+            do
+            {
+                pids.Add((int)pe.th32ProcessID);
+            } while (Process32Next(hSnap, ref pe));
+            return pids;
+        }
+        finally
+        {
+            CloseHandle(hSnap);
+        }
     }
 
     public static int? GetParentProcessId(int processId)

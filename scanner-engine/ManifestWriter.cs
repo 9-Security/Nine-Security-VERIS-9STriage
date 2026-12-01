@@ -10,6 +10,7 @@ public static class ManifestWriter
         string outputDir,
         string evidenceJsonPath,
         string reportPath,
+        byte[]? manifestHmacKey,
         CancellationToken cancellationToken = default)
     {
         var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -32,7 +33,7 @@ public static class ManifestWriter
         var manifestBytes = JsonSerializer.SerializeToUtf8Bytes(manifest, options);
         var manifestPath = Path.Combine(outputDir, "manifest.json");
         await File.WriteAllBytesAsync(manifestPath, manifestBytes, cancellationToken).ConfigureAwait(false);
-        await WriteManifestSignatureAsync(outputDir, manifestBytes, cancellationToken).ConfigureAwait(false);
+        await WriteManifestSignatureAsync(outputDir, manifestBytes, manifestHmacKey, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<string> ComputeSha256Async(string path, CancellationToken cancellationToken)
@@ -41,18 +42,22 @@ public static class ManifestWriter
         return Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
     }
 
-    private static async Task WriteManifestSignatureAsync(string outputDir, byte[] manifestBytes, CancellationToken cancellationToken)
+    /// <summary>
+    /// manifest.sig = HMAC-SHA256(manifest.json) under the per-request key delivered in the signed token. Central
+    /// derives the same key from the request id, so the package is bound to its request. BEFORE: a secret read from
+    /// the endpoint's environment (user-controlled; silently skipped when unset).
+    /// </summary>
+    private static async Task WriteManifestSignatureAsync(string outputDir, byte[] manifestBytes, byte[]? key, CancellationToken cancellationToken)
     {
         var signaturePath = Path.Combine(outputDir, "manifest.sig");
-        var secret = Environment.GetEnvironmentVariable("VERIS_MANIFEST_HMAC_SECRET");
-        if (string.IsNullOrWhiteSpace(secret))
+        if (key is null || key.Length == 0)
         {
             if (File.Exists(signaturePath))
                 File.Delete(signaturePath);
             return;
         }
 
-        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
+        using var hmac = new HMACSHA256(key);
         var signature = Convert.ToHexString(hmac.ComputeHash(manifestBytes)).ToLowerInvariant();
         await File.WriteAllTextAsync(signaturePath, signature + Environment.NewLine, cancellationToken).ConfigureAwait(false);
     }

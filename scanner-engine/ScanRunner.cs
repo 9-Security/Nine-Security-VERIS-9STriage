@@ -15,11 +15,14 @@ public sealed class ScanRunnerOptions
     public bool CreateZip { get; set; }
     public bool ZipOnlyOutput { get; set; }
     public long? TimeBudgetMsPerModule { get; set; }
+    internal long? TotalBudgetMs { get; set; }
     public string? LicensePath { get; set; }
     /// <summary>Bounded triage profile: fast, observe, or escalated.</summary>
     public string CollectionProfile { get; set; } = "fast";
     public int ObservationWindowSeconds { get; set; }
     public int ObservationIntervalSeconds { get; set; } = 15;
+    /// <summary>Per-request manifest HMAC key from the signed token (null for tokens that carry none).</summary>
+    public byte[]? ManifestHmacKey { get; set; }
 }
 
 public sealed class ScanRunnerResult
@@ -60,7 +63,18 @@ public static class ScanRunner
                 Environment.OSVersion.Platform.ToString(),
                 Environment.OSVersion.Version.ToString(),
                 Environment.Is64BitOperatingSystem ? "x64" : "x86");
-            emitter.SetPrivilegeLevel(GetPrivilegeLevel());
+            var privilegeLevel = GetPrivilegeLevel();
+            emitter.SetPrivilegeLevel(privilegeLevel);
+            if (OperatingSystem.IsWindows() && privilegeLevel != "elevated")
+            {
+                // The scanner must run elevated (docs/RUN_FIRST_VERSION.md). The run continues so evidence is not lost,
+                // but Central marks the package insufficient; say so up front instead of only in the report.
+                Console.Error.WriteLine(
+                    "WARNING: 9STriage is not running elevated (privilege_level=" + privilegeLevel + "). Signature checks, " +
+                    "catalog lookups and several collectors will be degraded and Central will mark this package as " +
+                    "insufficient evidence. Re-run from an administrator PowerShell or as SYSTEM.");
+                diagnostics.Add("privilege: not elevated; package will be marked insufficient by Central (re-run elevated)");
+            }
 
             var collectors = new ICollector[]
             {
@@ -73,47 +87,48 @@ public static class ScanRunner
                 new ArtefactCollector(),
                 new IntegrityCollector()
             };
-            var budgetPerCollectorMs = options.TimeBudgetMsPerModule ?? -1L;
-            var overallBudgetMs = budgetPerCollectorMs > 0 ? budgetPerCollectorMs * collectors.Length : -1L;
+            var collectorNames = collectors.Select(c => c.Name).ToArray();
+            var totalBudgetMs = options.TotalBudgetMs is > 0
+                ? options.TotalBudgetMs.Value
+                : ScanBudget.TotalBudgetMs(options.CollectionProfile);
+            var totalBudgetSec = (int)Math.Max(1L, totalBudgetMs / 1000L);
+            var workBudgetMs = ScanBudget.WorkBudgetMs(totalBudgetMs);
             var runSw = Stopwatch.StartNew();
             var execRows = new List<CollectorExecutionEntry>();
 
-            foreach (var collector in collectors)
+            for (var ci = 0; ci < collectors.Length; ci++)
             {
+                var collector = collectors[ci];
                 cancellationToken.ThrowIfCancellationRequested();
-                var remainingMs = overallBudgetMs > 0 ? Math.Max(0, overallBudgetMs - runSw.ElapsedMilliseconds) : -1L;
-                if (overallBudgetMs > 0 && remainingMs <= 0)
+                var remainingMs = Math.Max(0L, workBudgetMs - runSw.ElapsedMilliseconds);
+                if (remainingMs <= 0)
                 {
-                    diagnostics.Add($"{collector.Name}: timeout (global budget exhausted)");
-                    execRows.Add(new CollectorExecutionEntry
+                    // Record every collector that will not run, not just the first one.
+                    foreach (var skipped in collectors.Skip(ci))
                     {
-                        Collector = collector.Name,
-                        Status = "error",
-                        FailureReasonClass = "timeout",
-                    });
-                    failureReasons[collector.Name] = "timeout";
+                        diagnostics.Add($"{skipped.Name}: timeout (global budget exhausted; not run)");
+                        execRows.Add(new CollectorExecutionEntry
+                        {
+                            Collector = skipped.Name,
+                            Status = "error",
+                            FailureReasonClass = "timeout",
+                        });
+                        failureReasons[skipped.Name] = "timeout";
+                    }
                     partialScan = true;
                     break;
                 }
+                var collectorStartMs = runSw.ElapsedMilliseconds;
+                var evidenceCountBefore = emitter.Evidence.Count;
                 try
                 {
-                    var collectorStartMs = runSw.ElapsedMilliseconds;
-                    var evidenceCountBefore = emitter.Evidence.Count;
-                    var result = default(CollectResult);
-                    if (remainingMs > 0)
-                    {
-                        var collectorTimeoutMs = budgetPerCollectorMs > 0 ? Math.Min(remainingMs, budgetPerCollectorMs) : remainingMs;
-                        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                        linkedCts.CancelAfter(TimeSpan.FromMilliseconds(collectorTimeoutMs));
-                        result = await Task.Run(
-                            () => collector.Collect(emitter, collectorTimeoutMs, linkedCts.Token),
-                            linkedCts.Token
-                        ).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        result = collector.Collect(emitter, remainingMs, cancellationToken);
-                    }
+                    var collectorTimeoutMs = ScanBudget.ComputeCollectorShareMs(remainingMs, collectorNames, ci);
+                    using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    linkedCts.CancelAfter(TimeSpan.FromMilliseconds(collectorTimeoutMs));
+                    var result = await Task.Run(
+                        () => collector.Collect(emitter, collectorTimeoutMs, linkedCts.Token),
+                        linkedCts.Token
+                    ).ConfigureAwait(false);
                     var statusText = result.Status == CollectStatus.Ok ? "ok" : result.Status == CollectStatus.Partial ? "partial" : "error";
                     diagnostics.Add(string.IsNullOrWhiteSpace(result.Message)
                         ? $"{collector.Name}: {statusText}"
@@ -125,19 +140,25 @@ public static class ScanRunner
                         CollectStatus.Partial => "partial",
                         _ => "error"
                     };
+                    var budgetCancelled = linkedCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested;
+                    var reasonClass = ScanBudget.ResolveCollectorFailureReasonClass(
+                        result,
+                        budgetCancelled,
+                        cancellationToken.IsCancellationRequested);
                     execRows.Add(new CollectorExecutionEntry
                     {
                         Collector = collector.Name,
                         Status = stExec,
-                        FailureReasonClass = result.Status == CollectStatus.Ok ? null : (result.FailureReasonClass ?? "unknown"),
+                        FailureReasonClass = reasonClass,
                         DurationMs = (int)Math.Max(0L, runSw.ElapsedMilliseconds - collectorStartMs),
                         EvidenceEmittedCount = Math.Max(0, emitter.Evidence.Count - evidenceCountBefore),
                     });
 
                     if (result.Status != CollectStatus.Ok)
+                    {
                         partialScan = true;
-                    if (result.Status != CollectStatus.Ok && result.FailureReasonClass != null)
-                        failureReasons[collector.Name] = result.FailureReasonClass;
+                        failureReasons[collector.Name] = reasonClass ?? "unknown";
+                    }
                 }
                 catch (OperationCanceledException)
                 {
@@ -149,14 +170,16 @@ public static class ScanRunner
                         Collector = collector.Name,
                         Status = "error",
                         FailureReasonClass = "timeout",
-                        DurationMs = 0,
-                        EvidenceEmittedCount = 0,
+                        // Evidence emitted before the hard cancel stays in the package; report it honestly.
+                        DurationMs = (int)Math.Max(0L, runSw.ElapsedMilliseconds - collectorStartMs),
+                        EvidenceEmittedCount = Math.Max(0, emitter.Evidence.Count - evidenceCountBefore),
                     });
                 }
             }
 
             emitter.SetCollectorExecutionRecords(execRows);
             emitter.SetCollectionProfile(options.CollectionProfile);
+            emitter.SetDurationBudgetSecMax(totalBudgetSec);
             if (string.Equals(options.CollectionProfile, "escalated", StringComparison.OrdinalIgnoreCase))
             {
                 emitter.AddEvidence(
@@ -178,20 +201,35 @@ public static class ScanRunner
                     null);
             }
 
+            // Collection is over: stop holding write-excluding handles on analysed files, so updaters can replace them
+            // during the observation window and report writing (nothing is enriched after this point).
+            NineSTriage.Engine.Probes.LocalFile.ReleasePins();
+
             var baselinePids = CollectBaselinePids(emitter);
-            var normalizedWindow = Math.Clamp(options.ObservationWindowSeconds, 0, MaxObservationWindowSeconds);
+            var signedWindow = Math.Clamp(options.ObservationWindowSeconds, 0, MaxObservationWindowSeconds);
             var normalizedInterval = Math.Max(MinObservationIntervalSeconds, options.ObservationIntervalSeconds);
+            var remainingWorkMs = Math.Max(0L, workBudgetMs - runSw.ElapsedMilliseconds);
+            var effectiveWindow = ScanBudget.ComputeEffectiveObservationWindowSec(signedWindow, remainingWorkMs);
+            if (signedWindow > 0 && effectiveWindow == 0)
+            {
+                diagnostics.Add("observation: skipped (total budget left <15s after collection)");
+            }
+            else if (effectiveWindow > 0 && effectiveWindow < signedWindow)
+            {
+                diagnostics.Add($"observation: window reduced from {signedWindow}s to {effectiveWindow}s (total budget remaining)");
+            }
+
             var observedNetworkActivity = emitter.Evidence.Any(e => e.Category == "network");
             var obsResult = await RunBoundedObservationAsync(
-                normalizedWindow, normalizedInterval, startUtc, baselinePids, diagnostics, cancellationToken).ConfigureAwait(false);
+                effectiveWindow, normalizedInterval, runSw, workBudgetMs, baselinePids, diagnostics, cancellationToken).ConfigureAwait(false);
 
-            if (normalizedWindow > 0)
+            if (effectiveWindow > 0)
             {
                 if (!string.IsNullOrWhiteSpace(obsResult.ChurnScore))
                     emitter.SetConnectionChurnScore(obsResult.ChurnScore);
                 observedNetworkActivity = observedNetworkActivity || obsResult.TcpPeak > 0;
                 emitter.SetObservationMachineMetadata(
-                    normalizedWindow,
+                    effectiveWindow,
                     normalizedInterval,
                     obsResult.Rounds,
                     obsResult.ProcessUnionCount,
@@ -209,7 +247,10 @@ public static class ScanRunner
 
             var endUtc = DateTime.UtcNow;
             var durationMs = (long)(endUtc - startUtc).TotalMilliseconds;
-            emitter.SetCollectionMetadata(durationMs, partialScan, false);
+            var interferenceReasons = AssessInterference(emitter);
+            if (interferenceReasons.Count > 0)
+                diagnostics.Add($"interference_suspected: {string.Join(", ", interferenceReasons)}");
+            emitter.SetCollectionMetadata(durationMs, partialScan, interferenceReasons.Count > 0);
             emitter.SetDurationBudgetConsumedSec((int)Math.Round(durationMs / 1000.0, MidpointRounding.AwayFromZero));
             emitter.SetCollectionEndTimeUtc(endUtc.ToString("yyyy-MM-ddTHH:mm:ssZ"));
             emitter.SetDiagnostics(diagnostics);
@@ -229,7 +270,7 @@ public static class ScanRunner
                 Array.Empty<string>(),
                 cancellationToken).ConfigureAwait(false);
 
-            await ManifestWriter.WriteManifestAsync(options.OutputDir, evidencePath, reportPath, cancellationToken).ConfigureAwait(false);
+            await ManifestWriter.WriteManifestAsync(options.OutputDir, evidencePath, reportPath, options.ManifestHmacKey, cancellationToken).ConfigureAwait(false);
             var manifestPath = Path.Combine(options.OutputDir, "manifest.json");
 
             if (options.CreateZip && !string.IsNullOrEmpty(options.ZipPath))
@@ -261,6 +302,53 @@ public static class ScanRunner
                 ErrorMessage = ex.Message
             };
         }
+    }
+
+    private const int InterferenceMinProcessDelta = 5;
+    private const double InterferenceProcessDeltaFraction = 0.03;
+    private const int InterferenceMinOrphanSocketOwners = 2;
+
+    /// <summary>
+    /// Cross-source visibility check from the consistency summary. Conservative by design: the three process
+    /// sources are sampled seconds apart, so small deltas are normal churn and only larger ones count; sockets owned
+    /// by PIDs that no process source shows are the stronger hint (a process hidden from user-mode enumeration).
+    /// Reasons go to diagnostics (report-only); the metadata carries the boolean only.
+    /// </summary>
+    internal static List<string> AssessInterference(EvidenceEmitter emitter)
+    {
+        var reasons = new List<string>();
+        var summary = emitter.Evidence.FirstOrDefault(e => e.Signal == "consistency_summary");
+        if (summary == null)
+            return reasons;
+        static int Num(Dictionary<string, object?>? d, string key) =>
+            d != null && d.TryGetValue(key, out var v) && v is int i ? i : 0;
+        var sources = summary.Details.TryGetValue("process_sources", out var s) ? s as Dictionary<string, object?> : null;
+        var deltas = summary.Details.TryGetValue("deltas", out var dl) ? dl as Dictionary<string, object?> : null;
+        var network = summary.Details.TryGetValue("network_sources", out var ns) ? ns as Dictionary<string, object?> : null;
+
+        int toolhelp = Num(sources, "toolhelp_snapshot"), wmi = Num(sources, "wmi_win32_process"), tasklist = Num(sources, "tasklist");
+        var processCount = Math.Max(toolhelp, Math.Max(wmi, tasklist));
+        var threshold = Math.Max(InterferenceMinProcessDelta, (int)Math.Ceiling(processCount * InterferenceProcessDeltaFraction));
+        // A source that returned nothing failed (service stopped, timeout); its "delta" is not a disagreement.
+        var deltasToUse = new List<int>();
+        if (toolhelp > 0 && wmi > 0)
+        {
+            deltasToUse.Add(Num(deltas, "toolhelp_only_count"));
+            deltasToUse.Add(Num(deltas, "wmi_only_count"));
+        }
+        if (toolhelp > 0 && tasklist > 0)
+            deltasToUse.Add(Num(deltas, "tasklist_only_count"));
+        var worstDelta = deltasToUse.Count > 0 ? deltasToUse.Max() : 0;
+        if (worstDelta > threshold)
+            reasons.Add($"process_source_mismatch({worstDelta}>{threshold})");
+
+        // Distinct owner PIDs (older summaries without the field fall back to the larger per-protocol count).
+        var orphanOwners = network != null && network.ContainsKey("socket_owner_without_process_count")
+            ? Num(network, "socket_owner_without_process_count")
+            : Math.Max(Num(network, "tcp_owner_without_process_count"), Num(network, "udp_owner_without_process_count"));
+        if (toolhelp > 0 && orphanOwners >= InterferenceMinOrphanSocketOwners)
+            reasons.Add($"socket_owner_without_process({orphanOwners})");
+        return reasons;
     }
 
     private static void ApplyProcessContextToMemoryEvidence(EvidenceEmitter emitter)
@@ -331,6 +419,10 @@ public static class ScanRunner
             public int FirstRound { get; set; }
             public int LastRound { get; set; }
             public int SeenRounds { get; set; }
+            /// <summary>Image name captured while sampling (a later lookup by PID may hit an exited or reused PID).</summary>
+            public string? Name { get; set; }
+            /// <summary>The PID showed a different image name in a later round: the PID was reused within the window.</summary>
+            public bool NameChanged { get; set; }
         }
     }
 
@@ -349,13 +441,16 @@ public static class ScanRunner
                 continue;
             if (!obs.PerPidObservation.TryGetValue(pid, out var ob))
                 continue;
-            var t0 = startUtc.AddSeconds(ob.FirstRound * intervalSec).ToString("yyyy-MM-ddTHH:mm:ssZ");
-            var t1 = startUtc.AddSeconds(ob.LastRound * intervalSec).ToString("yyyy-MM-ddTHH:mm:ssZ");
+            var t0 = RoundTimeUtc(obs, ob.FirstRound, startUtc, intervalSec);
+            var t1 = RoundTimeUtc(obs, ob.LastRound, startUtc, intervalSec);
             e.Details["first_seen_utc"] = t0;
             e.Details["last_seen_utc"] = t1;
             e.Details["seen_count"] = ob.SeenRounds;
             e.Details["seen_in_observation_window"] = true;
             e.Details["seen_in_snapshot"] = true;
+            // The PID showed another image name during the window: the counts above may mix two processes.
+            if (ob.NameChanged)
+                e.Details["pid_reused_in_window"] = true;
         }
 
         foreach (var e in emitter.Evidence)
@@ -366,8 +461,8 @@ public static class ScanRunner
             if (string.IsNullOrEmpty(key)) continue;
             if (obs.TcpKeyObservation.TryGetValue(key, out var rounds))
             {
-                e.Details["first_seen_utc"] = startUtc.AddSeconds(Math.Max(0, rounds.FirstRound * intervalSec)).ToString("yyyy-MM-ddTHH:mm:ssZ");
-                e.Details["last_seen_utc"] = startUtc.AddSeconds(Math.Max(0, rounds.LastRound * intervalSec)).ToString("yyyy-MM-ddTHH:mm:ssZ");
+                e.Details["first_seen_utc"] = RoundTimeUtc(obs, rounds.FirstRound, startUtc, intervalSec);
+                e.Details["last_seen_utc"] = RoundTimeUtc(obs, rounds.LastRound, startUtc, intervalSec);
                 e.Details["seen_count"] = rounds.SeenRounds;
                 e.Details["seen_in_observation_window"] = true;
                 e.Details["seen_in_snapshot"] = true;
@@ -378,13 +473,8 @@ public static class ScanRunner
         foreach (var pid in obs.OnlyObservationPids)
         {
             if (baselinePids.Contains(pid)) continue;
-            string name = "unknown";
-            try
-            {
-                using var p = Process.GetProcessById(pid);
-                name = p.ProcessName ?? name;
-            }
-            catch { }
+            obs.PerPidObservation.TryGetValue(pid, out var ob);
+            var name = ob?.Name ?? "unknown";
 
             var details = new Dictionary<string, object?>
             {
@@ -392,11 +482,13 @@ public static class ScanRunner
                 ["seen_in_observation_window"] = true,
                 ["seen_in_snapshot"] = false
             };
-            if (obs.PerPidObservation.TryGetValue(pid, out var ob))
+            if (ob != null)
             {
-                details["first_seen_utc"] = startUtc.AddSeconds(ob.FirstRound * intervalSec).ToString("yyyy-MM-ddTHH:mm:ssZ");
-                details["last_seen_utc"] = startUtc.AddSeconds(ob.LastRound * intervalSec).ToString("yyyy-MM-ddTHH:mm:ssZ");
+                details["first_seen_utc"] = RoundTimeUtc(obs, ob.FirstRound, startUtc, intervalSec);
+                details["last_seen_utc"] = RoundTimeUtc(obs, ob.LastRound, startUtc, intervalSec);
                 details["seen_count"] = ob.SeenRounds;
+                if (ob.NameChanged)
+                    details["pid_reused_in_window"] = true;
             }
             emitter.AddEvidence(
                 $"process-obs-{pid}",
@@ -414,6 +506,18 @@ public static class ScanRunner
         }
     }
 
+    /// <summary>
+    /// Time a round actually ran. Observation starts only after every collector finished, so the former
+    /// "scan start + round * interval" placed first/last-seen times minutes too early.
+    /// </summary>
+    private static string RoundTimeUtc(ObservationResultDto obs, int round, DateTime startUtc, int intervalSec)
+    {
+        var t = round >= 0 && round < obs.RoundTimesUtc.Count
+            ? obs.RoundTimesUtc[round]
+            : startUtc.AddSeconds(Math.Max(0, round) * intervalSec); // defensive fallback only
+        return t.ToString("yyyy-MM-ddTHH:mm:ssZ");
+    }
+
     private static string? NetworkFingerprintFromDetails(Dictionary<string, object?> d)
     {
         int pid = -1;
@@ -429,8 +533,11 @@ public static class ScanRunner
         var lp = d.TryGetValue("local_port", out var lpv) ? lpv : null;
         var rp = d.TryGetValue("remote_port", out var rpv) ? rpv : null;
         if (la == null || ra == null) return null;
-        return $"{pid}|{la}:{lp}->{ra}:{rp}";
+        return TcpObservationSampler.FormatKey(pid, la, ScopeId(d, "local_scope_id"), lp, ra, ScopeId(d, "remote_scope_id"), rp);
     }
+
+    private static long ScopeId(Dictionary<string, object?> d, string key) =>
+        d.TryGetValue(key, out var v) ? v switch { long l => l, int i => i, uint u => u, _ => 0 } : 0;
 
     private sealed class ObservationResultDto
     {
@@ -448,6 +555,8 @@ public static class ScanRunner
         public HashSet<int> OnlyObservationPids { get; init; } = new();
         public HashSet<int> FinalRoundPids { get; init; } = new();
         public HashSet<int> EarlyExitPids { get; init; } = new();
+        /// <summary>Wall-clock UTC start of each observation round (index = round number).</summary>
+        public List<DateTime> RoundTimesUtc { get; init; } = new();
     }
 
     private sealed class TcpObservationStats
@@ -460,7 +569,8 @@ public static class ScanRunner
     private static async Task<ObservationResultDto> RunBoundedObservationAsync(
         int windowSeconds,
         int intervalSeconds,
-        DateTime startUtc,
+        Stopwatch runSw,
+        long workBudgetMs,
         HashSet<int> baselinePids,
         List<string> diagnostics,
         CancellationToken cancellationToken)
@@ -471,82 +581,127 @@ public static class ScanRunner
         }
 
         var acc = new ObservationAccumulator();
-        var rounds = Math.Max(1, windowSeconds / intervalSeconds);
+        var maxRounds = ScanBudget.MaxObservationRounds(windowSeconds, intervalSeconds);
+        var intervalMs = intervalSeconds * 1000L;
+        var obsDeadlineMs = Math.Min(workBudgetMs, runSw.ElapsedMilliseconds + windowSeconds * 1000L);
         var processCounts = new List<int>();
         var tcpCounts = new List<int>();
         var pidUnion = new HashSet<int>();
-        var finalRoundPids = new HashSet<int>();
         var tcpGlobalKeys = new Dictionary<string, TcpObservationStats>(StringComparer.Ordinal);
+        var roundTimesUtc = new List<DateTime>();
 
-        for (var i = 0; i <= rounds; i++)
+        for (var i = 0; i < maxRounds; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var sampledCount = 0;
-            foreach (var p in Process.GetProcesses())
-            {
-                try
-                {
-                    var id = p.Id;
-                    pidUnion.Add(id);
-                    sampledCount++;
-                    if (!acc.PerPid.TryGetValue(id, out var obs))
-                    {
-                        acc.PerPid[id] = new ObservationAccumulator.PidObservation
-                        {
-                            FirstRound = i,
-                            LastRound = i,
-                            SeenRounds = 1
-                        };
-                    }
-                    else
-                    {
-                        obs.LastRound = i;
-                        obs.SeenRounds++;
-                    }
-                }
-                finally { p.Dispose(); }
-            }
-            if (i == rounds)
-                finalRoundPids = new HashSet<int>(acc.PerPid.Where(kv => kv.Value.LastRound == i).Select(kv => kv.Key));
-            processCounts.Add(sampledCount);
-            if (sampledCount > acc.ProcessPeakSample)
-                acc.ProcessPeakSample = sampledCount;
+            var roundStartMs = runSw.ElapsedMilliseconds;
+            roundTimesUtc.Add(DateTime.UtcNow);
+            SampleObservationRound(i, acc, pidUnion, processCounts, tcpCounts, tcpGlobalKeys, cancellationToken);
 
+            var lastSampleMs = Math.Max(0L, runSw.ElapsedMilliseconds - roundStartMs);
+            var remainingObsMs = obsDeadlineMs - runSw.ElapsedMilliseconds;
+            var delayMs = ScanBudget.ComputeNextObservationDelayMs(
+                remainingObsMs, intervalMs, lastSampleMs, roundTimesUtc.Count, maxRounds);
+            if (delayMs < 0)
+                break;
+            await Task.Delay(TimeSpan.FromMilliseconds(delayMs), cancellationToken).ConfigureAwait(false);
+        }
+
+        return BuildObservationResult(windowSeconds, intervalSeconds, acc, pidUnion, processCounts, tcpCounts, tcpGlobalKeys, roundTimesUtc, baselinePids, diagnostics);
+    }
+
+    private static void SampleObservationRound(
+        int roundIndex,
+        ObservationAccumulator acc,
+        HashSet<int> pidUnion,
+        List<int> processCounts,
+        List<int> tcpCounts,
+        Dictionary<string, TcpObservationStats> tcpGlobalKeys,
+        CancellationToken cancellationToken)
+    {
+        var sampledCount = SampleProcessesForRound(roundIndex, acc, pidUnion);
+        processCounts.Add(sampledCount);
+        if (sampledCount > acc.ProcessPeakSample)
+            acc.ProcessPeakSample = sampledCount;
+
+        try
+        {
+            tcpCounts.Add(IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpConnections().Length);
+        }
+        catch
+        {
+            tcpCounts.Add(0);
+        }
+
+        foreach (var k in TcpObservationSampler.SnapshotEstablishedKeys(cancellationToken))
+        {
+            if (!tcpGlobalKeys.TryGetValue(k, out var stat))
+                tcpGlobalKeys[k] = new TcpObservationStats { FirstRound = roundIndex, LastRound = roundIndex, SeenRounds = 1 };
+            else
+            {
+                stat.LastRound = roundIndex;
+                stat.SeenRounds++;
+            }
+        }
+    }
+
+    private static int SampleProcessesForRound(int roundIndex, ObservationAccumulator acc, HashSet<int> pidUnion)
+    {
+        var sampledCount = 0;
+        foreach (var p in Process.GetProcesses())
+        {
             try
             {
-                var tcpCount = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpConnections().Length;
-                tcpCounts.Add(tcpCount);
-            }
-            catch
-            {
-                tcpCounts.Add(0);
-            }
-
-            var keys = TcpObservationSampler.SnapshotEstablishedKeys(cancellationToken);
-            foreach (var k in keys)
-            {
-                if (!tcpGlobalKeys.TryGetValue(k, out var stat))
+                var id = p.Id;
+                string? sampledName = null;
+                try { sampledName = p.ProcessName; } catch { /* exited between enumeration and read */ }
+                pidUnion.Add(id);
+                sampledCount++;
+                if (!acc.PerPid.TryGetValue(id, out var obs))
                 {
-                    tcpGlobalKeys[k] = new TcpObservationStats
+                    acc.PerPid[id] = new ObservationAccumulator.PidObservation
                     {
-                        FirstRound = i,
-                        LastRound = i,
+                        FirstRound = roundIndex,
+                        LastRound = roundIndex,
                         SeenRounds = 1,
+                        Name = sampledName
                     };
                 }
                 else
                 {
-                    stat.LastRound = i;
-                    stat.SeenRounds++;
+                    obs.LastRound = roundIndex;
+                    obs.SeenRounds++;
+                    if (sampledName != null)
+                    {
+                        if (obs.Name == null)
+                            obs.Name = sampledName;
+                        else if (!string.Equals(obs.Name, sampledName, StringComparison.OrdinalIgnoreCase))
+                            obs.NameChanged = true;
+                    }
                 }
             }
-
-            if (i < rounds)
-                await Task.Delay(TimeSpan.FromSeconds(intervalSeconds), cancellationToken).ConfigureAwait(false);
+            finally { p.Dispose(); }
         }
+        return sampledCount;
+    }
 
+    private static ObservationResultDto BuildObservationResult(
+        int windowSeconds,
+        int intervalSeconds,
+        ObservationAccumulator acc,
+        HashSet<int> pidUnion,
+        List<int> processCounts,
+        List<int> tcpCounts,
+        Dictionary<string, TcpObservationStats> tcpGlobalKeys,
+        List<DateTime> roundTimesUtc,
+        HashSet<int> baselinePids,
+        List<string> diagnostics)
+    {
         acc.ProcessUnionCount = pidUnion.Count;
-        acc.RoundsExecuted = rounds + 1;
+        acc.RoundsExecuted = roundTimesUtc.Count;
+        var lastRoundIndex = acc.RoundsExecuted - 1;
+        var finalRoundPids = lastRoundIndex >= 0
+            ? new HashSet<int>(acc.PerPid.Where(kv => kv.Value.LastRound == lastRoundIndex).Select(kv => kv.Key))
+            : new HashSet<int>();
         var processChurn = processCounts.Count > 1 ? Math.Abs(processCounts.Max() - processCounts.Min()) : 0;
         var tcpDelta = tcpCounts.Count > 1 ? Math.Abs(tcpCounts.Max() - tcpCounts.Min()) : 0;
         acc.TcpDelta = tcpDelta;
@@ -556,7 +711,7 @@ public static class ScanRunner
         var onlyObs = new HashSet<int>(pidUnion);
         onlyObs.ExceptWith(baselinePids);
         var earlyExitPids = acc.PerPid
-            .Where(kv => kv.Value.LastRound < acc.RoundsExecuted - 1)
+            .Where(kv => kv.Value.LastRound < lastRoundIndex)
             .Select(kv => kv.Key)
             .ToHashSet();
 
@@ -581,7 +736,8 @@ public static class ScanRunner
             TcpKeyObservation = tcpGlobalKeys,
             OnlyObservationPids = onlyObs,
             FinalRoundPids = finalRoundPids,
-            EarlyExitPids = earlyExitPids
+            EarlyExitPids = earlyExitPids,
+            RoundTimesUtc = roundTimesUtc
         };
     }
 
@@ -643,15 +799,12 @@ public static class ScanRunner
             row["first_round"] = ob.FirstRound;
             row["last_round"] = ob.LastRound;
             row["seen_rounds"] = ob.SeenRounds;
-        }
-        try
-        {
-            using var process = Process.GetProcessById(pid);
-            row["name"] = ProcessCollector.TruncateForEvidence(process.ProcessName, 80) ?? "unknown";
-        }
-        catch
-        {
-            // Best effort only; PID-only sample remains valid evidence.
+            // Name captured while sampling; a post-window PID lookup could name an unrelated process.
+            var name = ProcessCollector.TruncateForEvidence(ob.Name, 80);
+            if (name != null)
+                row["name"] = name;
+            if (ob.NameChanged)
+                row["pid_reused_in_window"] = true;
         }
         return row;
     }

@@ -11,6 +11,7 @@ public sealed class ConsistencyCollector : ICollector
     public string Name => "consistency";
 
     private const int MaxSamplePids = 10;
+    private const int TasklistTimeoutMs = 5000;
 
     public CollectResult Collect(IEvidenceSink sink, long remainingMs = -1, CancellationToken cancellationToken = default)
     {
@@ -23,6 +24,16 @@ public sealed class ConsistencyCollector : ICollector
             var wmi = SnapshotWmiProcessIds();
             var tasklist = SnapshotTasklistProcessIds(cancellationToken);
             var networkOwners = SnapshotNetworkOwnerSets();
+
+            // A socket owner is "without process" only if no source saw it: the sources are sampled seconds apart, so
+            // a process started after the Toolhelp walk can appear only in WMI/tasklist. Owners still missing are
+            // re-checked against a fresh snapshot taken now, which absorbs processes that started meanwhile.
+            var visible = new HashSet<int>(toolhelp);
+            visible.UnionWith(wmi);
+            visible.UnionWith(tasklist);
+            var allOwners = new HashSet<int>(networkOwners.TcpOwners.Concat(networkOwners.UdpOwners));
+            if (allOwners.Any(pid => !visible.Contains(pid)))
+                visible.UnionWith(SnapshotProcessIds());
 
             var details = new Dictionary<string, object?>
             {
@@ -45,10 +56,12 @@ public sealed class ConsistencyCollector : ICollector
                 {
                     ["tcp_owner_pid_count"] = networkOwners.TcpOwners.Count,
                     ["udp_owner_pid_count"] = networkOwners.UdpOwners.Count,
-                    ["tcp_owner_without_process_count"] = CountExcept(networkOwners.TcpOwners, toolhelp),
-                    ["udp_owner_without_process_count"] = CountExcept(networkOwners.UdpOwners, toolhelp),
-                    ["tcp_owner_without_process_sample"] = SampleExcept(networkOwners.TcpOwners, toolhelp),
-                    ["udp_owner_without_process_sample"] = SampleExcept(networkOwners.UdpOwners, toolhelp)
+                    ["tcp_owner_without_process_count"] = CountExcept(networkOwners.TcpOwners, visible),
+                    ["udp_owner_without_process_count"] = CountExcept(networkOwners.UdpOwners, visible),
+                    // Distinct PIDs across TCP and UDP (one PID with both sockets is one owner, not two).
+                    ["socket_owner_without_process_count"] = CountExcept(allOwners, visible),
+                    ["tcp_owner_without_process_sample"] = SampleExcept(networkOwners.TcpOwners, visible),
+                    ["udp_owner_without_process_sample"] = SampleExcept(networkOwners.UdpOwners, visible)
                 },
                 ["bounds"] = new Dictionary<string, object?>
                 {
@@ -70,7 +83,14 @@ public sealed class ConsistencyCollector : ICollector
                 "Cross-source process visibility consistency summary.",
                 null);
 
-            return CollectResult.Ok();
+            // An empty source means it failed (each enumerates at least System); say so instead of reporting Ok.
+            var unavailable = new List<string>();
+            if (toolhelp.Count == 0) unavailable.Add("toolhelp");
+            if (wmi.Count == 0) unavailable.Add("wmi");
+            if (tasklist.Count == 0) unavailable.Add("tasklist");
+            return unavailable.Count > 0
+                ? CollectResult.Partial("process_source_unavailable:" + string.Join("+", unavailable))
+                : CollectResult.Ok();
         }
         catch (Exception ex)
         {
@@ -78,8 +98,15 @@ public sealed class ConsistencyCollector : ICollector
         }
     }
 
+    /// <summary>
+    /// "toolhelp_snapshot" source: a real CreateToolhelp32Snapshot walk. It used to be Process.GetProcesses()
+    /// (NtQuerySystemInformation), which is not an independent view. Falls back to it only if Toolhelp fails.
+    /// </summary>
     private static HashSet<int> SnapshotProcessIds()
     {
+        var toolhelp = Win32Helper.SnapshotProcessIds();
+        if (toolhelp != null)
+            return toolhelp;
         var set = new HashSet<int>();
         foreach (var proc in Process.GetProcesses())
         {
@@ -115,10 +142,15 @@ public sealed class ConsistencyCollector : ICollector
         var set = new HashSet<int>();
         try
         {
+            // Absolute path: a bare "tasklist.exe" is searched in the scanner's own folder and the current
+            // directory first (often Downloads), so a planted copy would run with the scanner's privileges.
+            var tasklistPath = Path.Combine(Environment.SystemDirectory, "tasklist.exe");
+            if (!File.Exists(tasklistPath))
+                return set;
             using var proc = new Process();
             proc.StartInfo = new ProcessStartInfo
             {
-                FileName = "tasklist.exe",
+                FileName = tasklistPath,
                 Arguments = "/fo csv /nh",
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
@@ -127,8 +159,18 @@ public sealed class ConsistencyCollector : ICollector
                 StandardOutputEncoding = Encoding.UTF8
             };
             proc.Start();
-            var output = proc.StandardOutput.ReadToEnd();
-            proc.WaitForExit(3000);
+            // Read both pipes asynchronously so neither can block, and enforce the timeout on the whole run.
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
+            var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
+            if (!proc.WaitForExit(TasklistTimeoutMs))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { /* already exited */ }
+                return set;
+            }
+            if (!stdoutTask.Wait(TasklistTimeoutMs, cancellationToken))
+                return set;
+            _ = stderrTask; // drained only to keep the pipe from filling
+            var output = stdoutTask.Result;
             cancellationToken.ThrowIfCancellationRequested();
             using var reader = new StringReader(output);
             string? line;
@@ -201,61 +243,19 @@ public sealed class ConsistencyCollector : ICollector
 
     private static NetworkOwnerSets SnapshotNetworkOwnerSets()
     {
+        var tcp = new List<IpTableRow>();
+        var udp = new List<IpTableRow>();
+        foreach (var af in new[] { IpTableReader.AfInet, IpTableReader.AfInet6 })
+        {
+            IpTableReader.TryReadTcpConnections(af, tcp, out _);
+            IpTableReader.TryReadTcpListeners(af, tcp, out _);
+            IpTableReader.TryReadUdp(af, udp, out _);
+        }
         return new NetworkOwnerSets
         {
-            TcpOwners = SnapshotTcpOwnerPids(),
-            UdpOwners = SnapshotUdpOwnerPids()
+            TcpOwners = tcp.Select(r => r.Pid).ToHashSet(),
+            UdpOwners = udp.Select(r => r.Pid).ToHashSet()
         };
-    }
-
-    private static HashSet<int> SnapshotTcpOwnerPids()
-    {
-        var owners = new HashSet<int>();
-        uint size = 0;
-        if (Native.GetExtendedTcpTable(IntPtr.Zero, ref size, false, 2, 4, 0) != 122)
-            return owners;
-        var buf = new byte[size];
-        unsafe
-        {
-            fixed (byte* p = buf)
-            {
-                if (Native.GetExtendedTcpTable((IntPtr)p, ref size, false, 2, 4, 0) != 0)
-                    return owners;
-                uint numEntries = *(uint*)p;
-                var rowSize = (uint)Marshal.SizeOf<MibTcpRowOwnerPid>();
-                for (uint i = 0; i < numEntries; i++)
-                {
-                    var row = Marshal.PtrToStructure<MibTcpRowOwnerPid>((IntPtr)((byte*)p + 4 + (int)(i * rowSize)));
-                    owners.Add((int)row.dwOwningPid);
-                }
-            }
-        }
-        return owners;
-    }
-
-    private static HashSet<int> SnapshotUdpOwnerPids()
-    {
-        var owners = new HashSet<int>();
-        uint size = 0;
-        if (Native.GetExtendedUdpTable(IntPtr.Zero, ref size, false, 2, 2, 0) != 122)
-            return owners;
-        var buf = new byte[size];
-        unsafe
-        {
-            fixed (byte* p = buf)
-            {
-                if (Native.GetExtendedUdpTable((IntPtr)p, ref size, false, 2, 2, 0) != 0)
-                    return owners;
-                uint numEntries = *(uint*)p;
-                var rowSize = (uint)Marshal.SizeOf<MibUdpRowOwnerPid>();
-                for (uint i = 0; i < numEntries; i++)
-                {
-                    var row = Marshal.PtrToStructure<MibUdpRowOwnerPid>((IntPtr)((byte*)p + 4 + (int)(i * rowSize)));
-                    owners.Add((int)row.dwOwningPid);
-                }
-            }
-        }
-        return owners;
     }
 
     private sealed class NetworkOwnerSets
@@ -264,31 +264,4 @@ public sealed class ConsistencyCollector : ICollector
         public HashSet<int> UdpOwners { get; init; } = new();
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MibTcpRowOwnerPid
-    {
-        public uint dwState;
-        public uint dwLocalAddr;
-        public uint dwLocalPort;
-        public uint dwRemoteAddr;
-        public uint dwRemotePort;
-        public uint dwOwningPid;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MibUdpRowOwnerPid
-    {
-        public uint dwLocalAddr;
-        public uint dwLocalPort;
-        public uint dwOwningPid;
-    }
-
-    private static class Native
-    {
-        [DllImport("iphlpapi.dll", SetLastError = true)]
-        public static extern int GetExtendedTcpTable(IntPtr pTcpTable, ref uint pdwSize, bool sort, int ipVersion, int tblClass, uint reserved);
-
-        [DllImport("iphlpapi.dll", SetLastError = true)]
-        public static extern int GetExtendedUdpTable(IntPtr pUdpTable, ref uint pdwSize, bool sort, int ipVersion, int tblClass, uint reserved);
-    }
 }

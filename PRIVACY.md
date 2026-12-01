@@ -15,6 +15,15 @@ Even without collecting file contents or browser history, evidence packages may 
 - scheduled task commands
 - registry persistence values
 - executable hashes
+- host names from the Windows DNS client cache (names this computer resolved recently; not linked to a process)
+
+## Where The Package Goes
+
+The scanner writes the evidence package to the output directory on the endpoint. It is uploaded to VERIS
+Central only when the scanner is started with `--auto-submit` and a submission token (the dedicated launcher
+does this), or when you upload it yourself. If the upload fails, the package stays on disk. The package
+manifest is bound to its request with a per-request HMAC key from the signed token, so Central can tell a
+package collected for that request from an edited or substituted one.
 
 Review your legal, privacy, and incident-response authorization requirements before running the scanner or uploading evidence.
 
@@ -29,6 +38,14 @@ During analysis, Central may check the SHA-256 hashes of executables in the evid
 - Only hashes are sent. File contents, file names, paths, hostnames, usernames, and contact details are not.
 - A hash is a one-way fingerprint of a file's contents and cannot be used to reconstruct the file.
 - Those services may retain the hashes they are queried with under their own policies.
+
+### Address And Domain Checks
+
+Central matches the evidence's public connection addresses and the domain names in it (including DNS cache
+entries) against known command-and-control indicators. One check runs against a local index inside Central,
+so nothing leaves it. A second check sends those addresses, domain names and the hashes of the most suspicious
+executables to Nine-Security's own threat-intelligence service, threat-pulse, which runs on Cloudflare Workers
+and does not log or store the values it is asked about. File contents never leave the endpoint.
 
 See also the Nine-Security Privacy Policy: https://nine-security.com/privacy.html
 

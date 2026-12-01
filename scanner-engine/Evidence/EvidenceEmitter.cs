@@ -81,12 +81,19 @@ public sealed class EvidenceEmitter : IEvidenceSink
 
     public string CollectionProfileStored { get; private set; } = "fast";
     private List<CollectorExecutionEntry>? _collectorExecution;
-    private int _durationBudgetSecMax = 600;
+    private int _durationBudgetSecMax = Probes.ScanBudget.FastTotalSec;
 
     public void SetCollectionProfile(string? profile)
     {
         var p = (profile ?? "fast").Trim().ToLowerInvariant();
         CollectionProfileStored = p is "observe" or "escalated" or "fast" ? p : "fast";
+        _durationBudgetSecMax = Probes.ScanBudget.TotalBudgetSec(CollectionProfileStored);
+    }
+
+    internal void SetDurationBudgetSecMax(int budgetSec)
+    {
+        if (budgetSec > 0)
+            _durationBudgetSecMax = budgetSec;
     }
 
     public void SetCollectorExecutionRecords(List<CollectorExecutionEntry>? rows) => _collectorExecution = rows;

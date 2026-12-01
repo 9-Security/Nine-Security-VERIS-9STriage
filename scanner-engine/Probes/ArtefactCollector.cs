@@ -22,30 +22,31 @@ public sealed class ArtefactCollector : ICollector
         if (!OperatingSystem.IsWindows())
             return CollectResult.Fail("Artefact collector is Windows-only.", "api_not_supported");
 
-        var start = Stopwatch.StartNew();
-        long Remaining() => remainingMs < 0 ? -1 : Math.Max(0, remainingMs - start.ElapsedMilliseconds);
+        var deadline = CollectorDeadline.Start(remainingMs);
 
         try
         {
-            if (Remaining() == 0) return CollectResult.Partial();
-            var r1 = CollectPrefetchSnapshot(sink, Remaining(), cancellationToken);
+            if (deadline.IsNear()) return CollectResult.Partial("time_budget");
+            var r1 = CollectPrefetchSnapshot(sink, deadline, cancellationToken);
             if (r1.Status == CollectStatus.Fail) return r1;
 
-            if (Remaining() == 0) return CollectResult.Partial();
-            var r2 = CollectAmcacheSnapshot(sink, Remaining(), cancellationToken);
+            if (deadline.IsNear()) return CollectResult.Partial("time_budget");
+            var r2 = CollectAmcacheSnapshot(sink, deadline, cancellationToken);
             if (r2.Status == CollectStatus.Fail) return r2;
 
-            if (Remaining() == 0) return CollectResult.Partial();
-            var r3 = CollectEventLogIndicator(sink, Remaining(), cancellationToken);
+            if (deadline.IsNear()) return CollectResult.Partial("time_budget");
+            var r3 = CollectEventLogIndicator(sink, deadline, cancellationToken);
             if (r3.Status == CollectStatus.Fail) return r3;
 
-            if (Remaining() == 0) return CollectResult.Partial();
-            var r4 = CollectRecentExecutables(sink, Remaining(), cancellationToken);
+            if (deadline.IsNear()) return CollectResult.Partial("time_budget");
+            var r4 = CollectRecentExecutables(sink, deadline, cancellationToken);
             if (r4.Status == CollectStatus.Fail) return r4;
 
-            bool anyPartial = r1.Status == CollectStatus.Partial || r2.Status == CollectStatus.Partial ||
-                              r3.Status == CollectStatus.Partial || r4.Status == CollectStatus.Partial;
-            return anyPartial ? CollectResult.Partial() : CollectResult.Ok();
+            var partials = new[] { r1, r2, r3, r4 }.Where(r => r.Status == CollectStatus.Partial).ToList();
+            if (partials.Count == 0)
+                return CollectResult.Ok();
+            var reasons = partials.Select(r => r.Message).Where(m => !string.IsNullOrWhiteSpace(m)).ToList();
+            return CollectResult.Partial(reasons.Count > 0 ? string.Join("; ", reasons) : null);
         }
         catch (Exception ex)
         {
@@ -53,23 +54,35 @@ public sealed class ArtefactCollector : ICollector
         }
     }
 
-    private static CollectResult CollectPrefetchSnapshot(IEvidenceSink sink, long remainingMs, CancellationToken ct)
+    private static IEnumerable<string> NewestFirst(string dir, string pattern)
     {
-        var sysRoot = Environment.GetEnvironmentVariable("SystemRoot");
+        var files = new List<FileInfo>();
+        foreach (var f in new DirectoryInfo(dir).EnumerateFiles(pattern))
+        {
+            try { _ = f.LastWriteTimeUtc; files.Add(f); }
+            catch (IOException) { /* vanished while listing */ }
+        }
+        return files.OrderByDescending(f => f.LastWriteTimeUtc).Select(f => f.FullName);
+    }
+
+    private static CollectResult CollectPrefetchSnapshot(IEvidenceSink sink, CollectorDeadline deadline, CancellationToken ct)
+    {
+        var sysRoot = Environment.GetFolderPath(Environment.SpecialFolder.Windows); // known folder, not the user-controllable %SystemRoot%
         if (string.IsNullOrEmpty(sysRoot)) return CollectResult.Partial();
 
         var searchDir = Path.Combine(sysRoot, "Prefetch");
         if (!Directory.Exists(searchDir)) return CollectResult.Partial();
 
-        bool partial = false;
+        string? partialReason = null;
         int seq = 0;
         try
         {
-            foreach (var path in Directory.EnumerateFiles(searchDir, "*.pf"))
+            // Newest first: with a cap, the most recently run executables matter most for triage.
+            foreach (var path in NewestFirst(searchDir, "*.pf"))
             {
-                if (remainingMs >= 0 && remainingMs < 50) { partial = true; break; }
+                if (deadline.IsNear(50)) { partialReason = "time_budget"; break; }
                 ct.ThrowIfCancellationRequested();
-                if (seq >= MaxPrefetchEvidence) { partial = true; break; }
+                if (seq >= MaxPrefetchEvidence) { partialReason = "prefetch_evidence_cap"; break; }
                 var filename = Path.GetFileName(path) ?? "unknown";
                 long sizeBytes = 0;
                 try
@@ -87,13 +100,13 @@ public sealed class ArtefactCollector : ICollector
                     "prefetch_anomaly", details, 0.5, "low", "Prefetch file observed (snapshot)", null);
             }
         }
-        catch (UnauthorizedAccessException) { partial = true; }
-        return partial ? CollectResult.Partial() : CollectResult.Ok();
+        catch (UnauthorizedAccessException) { partialReason = "prefetch_access_denied"; }
+        return partialReason != null ? CollectResult.Partial(partialReason) : CollectResult.Ok();
     }
 
-    private static CollectResult CollectAmcacheSnapshot(IEvidenceSink sink, long remainingMs, CancellationToken ct)
+    private static CollectResult CollectAmcacheSnapshot(IEvidenceSink sink, CollectorDeadline deadline, CancellationToken ct)
     {
-        var sysRoot = Environment.GetEnvironmentVariable("SystemRoot");
+        var sysRoot = Environment.GetFolderPath(Environment.SpecialFolder.Windows); // known folder, not the user-controllable %SystemRoot%
         if (string.IsNullOrEmpty(sysRoot)) return CollectResult.Ok();
 
         var path = Path.Combine(sysRoot, "AppCompat", "Programs", "Amcache.hve");
@@ -116,76 +129,87 @@ public sealed class ArtefactCollector : ICollector
         return CollectResult.Ok();
     }
 
-    private static CollectResult CollectEventLogIndicator(IEvidenceSink sink, long remainingMs, CancellationToken ct)
+    private const int MaxRecentSystemEvents = 8;
+    private const int MaxTargetedEventsPerQuery = 5;
+    private const string EventlogProvider = "Microsoft-Windows-Eventlog";
+    private const string SecurityAuditingProvider = "Microsoft-Windows-Security-Auditing";
+
+    /// <summary>
+    /// Targeted lookups for anti-forensic events. 104 (a log was cleared) is written to System; 1100 (event
+    /// logging shut down), 1102 (audit log cleared) and 4719 (audit policy changed) live in Security.
+    /// </summary>
+    private static readonly (string Channel, string XPath)[] TargetedEventQueries =
+    {
+        ("System", $"*[System[Provider[@Name='{EventlogProvider}'] and (EventID=104)]]"),
+        ("Security", $"*[System[(Provider[@Name='{EventlogProvider}'] and (EventID=1100 or EventID=1102)) or (Provider[@Name='{SecurityAuditingProvider}'] and EventID=4719)]]"),
+    };
+
+    private static CollectResult CollectEventLogIndicator(IEvidenceSink sink, CollectorDeadline deadline, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        var seen = new HashSet<(string Channel, long RecordId)>();
+        var partialReasons = new List<string>();
+        var timedOut = new System.Runtime.CompilerServices.StrongBox<bool>();
+
+        int targetedSeq = 0;
+        foreach (var (channel, xpath) in TargetedEventQueries)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (deadline.IsNear())
+            {
+                partialReasons.Add("time_budget");
+                return CollectResult.Partial(string.Join(",", partialReasons));
+            }
+            try
+            {
+                foreach (var rev in ReadNewestEvents(channel, xpath, MaxTargetedEventsPerQuery, deadline, timedOut))
+                {
+                    using (rev)
+                    {
+                        if (rev.RecordId is long rid && !seen.Add((channel, rid)))
+                            continue;
+                        targetedSeq++;
+                        sink.AddEvidence($"EV-A-ELT-{targetedSeq}", "artefact", "event_log", null, channel, null,
+                            "event_log_indicator", BuildEventDetails(rev, channel, "targeted"), 0.75, "medium",
+                            "Anti-forensic or audit-policy event record found (bounded; no rendered message)", null);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or EventLogException)
+            {
+                // Security channel needs admin (or Event Log Readers); report the gap rather than fabricate rows.
+                partialReasons.Add($"{channel.ToLowerInvariant()}_log_unreadable");
+            }
+        }
+
+        if (deadline.IsNear())
+        {
+            partialReasons.Add("time_budget");
+            return CollectResult.Partial(string.Join(",", partialReasons));
+        }
         try
         {
-            var query = new EventLogQuery("System", PathType.LogName, "*") { ReverseDirection = true };
-            using var reader = new EventLogReader(query);
             int seq = 0;
-            var maxEvidence = 8;
-            for (var rev = reader.ReadEvent(); rev != null && seq < maxEvidence; rev = reader.ReadEvent())
+            foreach (var rev in ReadNewestEvents("System", "*", MaxRecentSystemEvents, deadline, timedOut))
             {
                 using (rev)
                 {
                     ct.ThrowIfCancellationRequested();
+                    if (rev.RecordId is long rid && !seen.Add(("System", rid)))
+                        continue;
                     seq++;
-                    long? ridNullable = rev.RecordId;
-                    int id = ridNullable.HasValue ? unchecked((ushort)ridNullable.Value) : seq;
-                    var time = rev.TimeCreated?.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") ?? "";
-                    var provider = rev.ProviderName ?? "";
-                    string kind = "operational_indicator";
-                    if (id is 104 or 1100 or 1102)
-                        kind = "log_clear_reset";
-                    else if (provider.Contains("Audit", StringComparison.OrdinalIgnoreCase) ||
-                             id == 4719 || id == 1102)
-                        kind = "audit_policy_weakness";
-
-                    var details = new Dictionary<string, object?>
-                    {
-                        ["channel"] = "System",
-                        ["provider"] = provider,
-                        ["event_id"] = id,
-                        ["record_time_utc"] = time,
-                        ["indicator_kind"] = kind
-                    };
                     sink.AddEvidence($"EV-A-EL-{seq}", "artefact", "event_log", null, "System", null,
-                        "event_log_indicator", details, 0.6, "low",
+                        "event_log_indicator", BuildEventDetails(rev, "System", "recent_sample"), 0.6, "low",
                         "Windows event record metadata sampled (bounded; no rendered message)", null);
                 }
             }
 
-            if (seq == 0)
-            {
-                IntPtr hLog = Native.OpenEventLogW(IntPtr.Zero, "System");
-                if (hLog == IntPtr.Zero) return CollectResult.Ok();
-                try
-                {
-                    var buf = new byte[8192];
-                    if (!Native.ReadEventLogW(hLog, EventlogSequentialRead | EventlogForwardsRead, 0, buf, (uint)buf.Length, out uint read, out _)
-                        || read == 0)
-                        return CollectResult.Ok();
-                    sink.AddEvidence("EV-A-EventLog-1", "artefact", "event_log", null, "System", null,
-                        "event_log_indicator", new Dictionary<string, object?>
-                        {
-                            ["channel"] = "System",
-                            ["readable"] = true,
-                            ["indicator_kind"] = "operational_indicator",
-                            ["provider"] = "unknown",
-                            ["event_id"] = null as object,
-                            ["record_time_utc"] = null as object,
-                        }, 0.5, "low",
-                        "Event log reachable but structured read returned no rows (fallback observable only).", null);
-                }
-                finally
-                {
-                    Native.CloseEventLog(hLog);
-                }
-            }
+            if (seq == 0 && targetedSeq == 0)
+                EmitLegacyEventLogReachability(sink);
         }
         catch (Exception ex)
         {
+            partialReasons.Add("system_recent_sample_failed");
             sink.AddEvidence("EV-A-EventLog-err", "artefact", "event_log", null, "System", null,
                 "event_log_indicator", new Dictionary<string, object?>
                 {
@@ -195,30 +219,129 @@ public sealed class ArtefactCollector : ICollector
                 }, 0.4, "low",
                 "Event log sampling constrained (exceptions are observable fact only)", null);
         }
-        return CollectResult.Ok();
+
+        if ((timedOut.Value || deadline.IsNear()) && !partialReasons.Contains("time_budget"))
+            partialReasons.Add("time_budget"); // a read may have stopped on the deadline rather than end-of-log
+        return partialReasons.Count > 0 ? CollectResult.Partial(string.Join(",", partialReasons)) : CollectResult.Ok();
     }
 
-    private static CollectResult CollectRecentExecutables(IEvidenceSink sink, long remainingMs, CancellationToken ct)
+    private const long MaxEventReadWaitMs = 10_000;
+
+    /// <summary>
+    /// Newest-first, bounded by count and by the deadline: each ReadEvent waits at most the remaining budget
+    /// (a filtered query over a large log can otherwise block for a long time). A timed-out read throws
+    /// EventLogException(ERROR_TIMEOUT); it ends the sequence and sets <paramref name="timedOut"/>, so callers
+    /// report time_budget rather than an unreadable log. Events are yielded undisposed; the caller owns each one.
+    /// </summary>
+    private static IEnumerable<EventRecord> ReadNewestEvents(string channel, string xpath, int max, CollectorDeadline deadline,
+        System.Runtime.CompilerServices.StrongBox<bool> timedOut)
     {
-        var sysRoot = Environment.GetEnvironmentVariable("SystemRoot");
+        var query = new EventLogQuery(channel, PathType.LogName, xpath) { ReverseDirection = true };
+        using var reader = new EventLogReader(query);
+        for (int n = 0; n < max; n++)
+        {
+            if (deadline.IsNear())
+            {
+                timedOut.Value = true;
+                yield break;
+            }
+            EventRecord? rev;
+            try
+            {
+                rev = deadline.IsUnlimited
+                    ? reader.ReadEvent()
+                    : reader.ReadEvent(TimeSpan.FromMilliseconds(Math.Clamp(deadline.RemainingMs / 2, 50, MaxEventReadWaitMs)));
+            }
+            catch (EventLogException ex) when (IsTimeout(ex))
+            {
+                timedOut.Value = true;
+                yield break;
+            }
+            if (rev == null)
+                yield break;
+            yield return rev;
+        }
+    }
+
+    private const int ErrorTimeout = 1460;
+
+    private static bool IsTimeout(Exception ex) =>
+        ex.HResult == ErrorTimeout || (ex.HResult & 0xFFFF) == ErrorTimeout && (ex.HResult & 0x7FFF0000) == 0x00070000;
+
+    private static Dictionary<string, object?> BuildEventDetails(EventRecord rev, string channel, string source)
+    {
+        var provider = rev.ProviderName ?? "";
+        return new Dictionary<string, object?>
+        {
+            ["channel"] = channel,
+            ["provider"] = provider,
+            ["event_id"] = rev.Id, // the event ID, not RecordId (the log's sequence number)
+            ["record_id"] = rev.RecordId,
+            ["record_time_utc"] = rev.TimeCreated?.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ") ?? "",
+            ["indicator_kind"] = ClassifyEvent(provider, rev.Id),
+            ["query"] = source
+        };
+    }
+
+    internal static string ClassifyEvent(string provider, int eventId)
+    {
+        if (string.Equals(provider, EventlogProvider, StringComparison.OrdinalIgnoreCase) && eventId is 104 or 1100 or 1102)
+            return "log_clear_reset";
+        if (string.Equals(provider, SecurityAuditingProvider, StringComparison.OrdinalIgnoreCase) && eventId == 4719)
+            return "audit_policy_weakness";
+        return "operational_indicator";
+    }
+
+    private static void EmitLegacyEventLogReachability(IEvidenceSink sink)
+    {
+        IntPtr hLog = Native.OpenEventLogW(IntPtr.Zero, "System");
+        if (hLog == IntPtr.Zero) return;
+        try
+        {
+            var buf = new byte[8192];
+            if (!Native.ReadEventLogW(hLog, EventlogSequentialRead | EventlogForwardsRead, 0, buf, (uint)buf.Length, out uint read, out _)
+                || read == 0)
+                return;
+            sink.AddEvidence("EV-A-EventLog-1", "artefact", "event_log", null, "System", null,
+                "event_log_indicator", new Dictionary<string, object?>
+                {
+                    ["channel"] = "System",
+                    ["readable"] = true,
+                    ["indicator_kind"] = "operational_indicator",
+                    ["provider"] = "unknown",
+                    ["event_id"] = null as object,
+                    ["record_time_utc"] = null as object,
+                }, 0.5, "low",
+                "Event log reachable but structured read returned no rows (fallback observable only).", null);
+        }
+        finally
+        {
+            Native.CloseEventLog(hLog);
+        }
+    }
+
+    private static CollectResult CollectRecentExecutables(IEvidenceSink sink, CollectorDeadline deadline, CancellationToken ct)
+    {
+        var sysRoot = Environment.GetFolderPath(Environment.SpecialFolder.Windows); // known folder, not the user-controllable %SystemRoot%
         if (string.IsNullOrEmpty(sysRoot)) return CollectResult.Ok();
 
         var searchDir = Path.Combine(sysRoot, "Prefetch");
         if (!Directory.Exists(searchDir)) return CollectResult.Ok();
 
         var cutoffUtc = DateTime.UtcNow.AddSeconds(-RecentExecutableWindowSeconds);
-        bool partial = false;
+        string? partialReason = null;
         int seq = 0;
         try
         {
-            foreach (var path in Directory.EnumerateFiles(searchDir, "*.pf"))
+            // Newest first: with a cap, the most recently run executables matter most for triage.
+            foreach (var path in NewestFirst(searchDir, "*.pf"))
             {
-                if (remainingMs >= 0 && remainingMs < 50) { partial = true; break; }
+                if (deadline.IsNear(50)) { partialReason = "time_budget"; break; }
                 ct.ThrowIfCancellationRequested();
                 FileInfo? fi = null;
                 try { fi = new FileInfo(path); } catch { continue; }
                 if (fi.LastWriteTimeUtc < cutoffUtc) continue;
-                if (seq >= MaxRecentExecutableEvidence) { partial = true; break; }
+                if (seq >= MaxRecentExecutableEvidence) { partialReason = "recent_executable_evidence_cap"; break; }
                 var filename = fi.Name;
                 var modifiedUtc = fi.LastWriteTimeUtc.ToString("yyyy-MM-ddTHH:mm:ssZ");
                 seq++;
@@ -233,8 +356,8 @@ public sealed class ArtefactCollector : ICollector
                     "Recently modified executable artefact (Prefetch; basename only, no path)", null);
             }
         }
-        catch (UnauthorizedAccessException) { partial = true; }
-        return partial ? CollectResult.Partial() : CollectResult.Ok();
+        catch (UnauthorizedAccessException) { partialReason = "prefetch_access_denied"; }
+        return partialReason != null ? CollectResult.Partial(partialReason) : CollectResult.Ok();
     }
 
     private static class Native

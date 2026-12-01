@@ -25,8 +25,15 @@ public sealed class MemoryCollector : ICollector
     private const uint MemPrivate = 0x20000;
     private const uint MemMapped = 0x40000;
     private const uint MemImage = 0x1000000;
+    // Base protection values (low byte) and modifiers. Compare on the masked base value: a region can carry
+    // PAGE_GUARD / PAGE_NOCACHE / PAGE_TARGETS_* bits, which made exact == comparisons miss executable memory.
+    private const uint PageNoAccess = 0x01;
+    private const uint PageExecute = 0x10;
     private const uint PageExecuteRead = 0x20;
     private const uint PageExecuteReadwrite = 0x40;
+    private const uint PageExecuteWritecopy = 0x80;
+    private const uint PageBaseMask = 0xFF;
+    private const uint PageGuard = 0x100;
     private const uint ListModulesAll = 3;
 
     public CollectResult Collect(IEvidenceSink sink, long remainingMs = -1, CancellationToken cancellationToken = default)
@@ -34,9 +41,10 @@ public sealed class MemoryCollector : ICollector
         if (!OperatingSystem.IsWindows())
             return CollectResult.Fail("Memory collector is Windows-only.", "api_not_supported");
 
-        var start = Stopwatch.StartNew();
+        var deadline = CollectorDeadline.Start(remainingMs);
         bool partialData = false;
         bool accessDenied = false;
+        bool timeBudgetHit = false;
 
         try
         {
@@ -44,9 +52,10 @@ public sealed class MemoryCollector : ICollector
             foreach (Process? proc in processes)
             {
                 if (proc == null) continue;
-                if (remainingMs >= 0 && start.ElapsedMilliseconds >= remainingMs)
+                if (deadline.IsNear())
                 {
                     partialData = true;
+                    timeBudgetHit = true;
                     break;
                 }
                 cancellationToken.ThrowIfCancellationRequested();
@@ -55,7 +64,7 @@ public sealed class MemoryCollector : ICollector
                 string name = proc.ProcessName ?? "unknown";
                 try
                 {
-                    CollectMemoryHeuristicsForProcess(sink, pid, name, ref partialData, ref accessDenied, remainingMs >= 0 ? remainingMs - start.ElapsedMilliseconds : -1, cancellationToken);
+                    CollectMemoryHeuristicsForProcess(sink, pid, name, ref partialData, ref accessDenied, ref timeBudgetHit, deadline, cancellationToken);
                 }
                 catch (OperationCanceledException)
                 {
@@ -68,9 +77,12 @@ public sealed class MemoryCollector : ICollector
                 }
             }
 
-            if (partialData && accessDenied)
-                return CollectResult.Partial("access_denied");
-            return partialData ? CollectResult.Partial() : CollectResult.Ok();
+            if (!partialData)
+                return CollectResult.Ok();
+            var reasons = new List<string>();
+            if (accessDenied) reasons.Add("access_denied");
+            if (timeBudgetHit) reasons.Add("time_budget");
+            return CollectResult.Partial(reasons.Count > 0 ? string.Join(",", reasons) : null);
         }
         catch (Exception ex)
         {
@@ -84,7 +96,8 @@ public sealed class MemoryCollector : ICollector
         string name,
         ref bool partialData,
         ref bool accessDenied,
-        long remainingMs,
+        ref bool timeBudgetHit,
+        CollectorDeadline deadline,
         CancellationToken ct)
     {
         IntPtr hProc = Native.OpenProcess(ProcessQueryAndVmRead, false, (uint)pid);
@@ -116,10 +129,16 @@ public sealed class MemoryCollector : ICollector
 
             while (true)
             {
-                if (remainingMs >= 0) { /* time check could be added per iteration */ }
                 ct.ThrowIfCancellationRequested();
+                if (deadline.IsNear())
+                {
+                    // Stop walking this process; the summary below still reports what was seen so far.
+                    partialData = true;
+                    timeBudgetHit = true;
+                    break;
+                }
 
-                if (Native.VirtualQueryEx(hProc, (IntPtr)addr, out mbi, (uint)Marshal.SizeOf<MemoryBasicInformation>()) == UIntPtr.Zero)
+                if (Native.VirtualQueryEx(hProc, (IntPtr)addr, out mbi, (nuint)Marshal.SizeOf<MemoryBasicInformation>()) == UIntPtr.Zero)
                     break;
 
                 nint baseAddr = mbi.BaseAddress;
@@ -128,10 +147,10 @@ public sealed class MemoryCollector : ICollector
 
                 // MEM_MAPPED / MEM_IMAGE + RWX
                 if (mbi.State == MemCommit && (mbi.Type == MemMapped || mbi.Type == MemImage) &&
-                    mbi.Protect == PageExecuteReadwrite && mappedRwxCount < MaxMappedRwxPerProcess)
+                    IsWritableExecutable(mbi.Protect) && mappedRwxCount < MaxMappedRwxPerProcess)
                 {
                     mappedRwxCount++;
-                    AddOrUpdateTopRegion(topRegions, baseHex, regionSize, "RWX", mbi.Type == MemImage ? "image" : "mapped", "mapped_rwx");
+                    AddOrUpdateTopRegion(topRegions, baseHex, regionSize, ProtectionToString(mbi.Protect), mbi.Type == MemImage ? "image" : "mapped", "mapped_rwx");
                     if (emittedMappedRwx < MaxFallbackRegionSignalsPerProcess)
                     {
                         emittedMappedRwx++;
@@ -154,7 +173,7 @@ public sealed class MemoryCollector : ICollector
                 {
                     uint p = mbi.Protect;
 
-                    if (p == PageExecuteRead || p == PageExecuteReadwrite)
+                    if (IsExecutable(p))
                     {
                         privateExecCount++;
                         AddOrUpdateTopRegion(topRegions, baseHex, regionSize, ProtectionToString(p), "private", "private_exec");
@@ -178,10 +197,10 @@ public sealed class MemoryCollector : ICollector
                         anomalyBases.Add(baseAddr);
                     }
 
-                    if (p == PageExecuteReadwrite)
+                    if (IsWritableExecutable(p))
                     {
                         rwxCount++;
-                        AddOrUpdateTopRegion(topRegions, baseHex, regionSize, "RWX", "private", "rwx");
+                        AddOrUpdateTopRegion(topRegions, baseHex, regionSize, ProtectionToString(p), "private", "rwx");
                         if (emittedRwx < MaxFallbackRegionSignalsPerProcess)
                         {
                             emittedRwx++;
@@ -189,7 +208,7 @@ public sealed class MemoryCollector : ICollector
                             var detailsRwx = new Dictionary<string, object?>
                             {
                                 ["base_address"] = baseHex,
-                                ["protection"] = "RWX",
+                                ["protection"] = ProtectionToString(p),
                                 ["region_size"] = (long)regionSize,
                                 ["region_type"] = "private",
                                 ["backed"] = false
@@ -202,12 +221,12 @@ public sealed class MemoryCollector : ICollector
                     }
 
                     // High entropy + optional suspicious_executable_region
-                    if (highEntropyCount < MaxHighEntropyRegionsPerProcess && regionSize >= MinRegionSizeForEntropy)
+                    if (highEntropyCount < MaxHighEntropyRegionsPerProcess && regionSize >= MinRegionSizeForEntropy && IsReadable(p))
                     {
                         int sampleCap = regionSize >= EntropySampleBytesLarge ? EntropySampleBytesLarge : EntropySampleBytes;
                         int toRead = (int)Math.Min(regionSize, (ulong)sampleCap);
                         var sample = new byte[toRead];
-                        if (Native.ReadProcessMemory(hProc, baseAddr, sample, (uint)toRead, out uint read) && read >= 256)
+                        if (Native.ReadProcessMemory(hProc, baseAddr, sample, (nuint)toRead, out nuint read) && read >= 256)
                         {
                             double entropy = ComputeEntropy(sample.AsSpan(0, (int)read));
                             if (entropy >= HighEntropyThreshold)
@@ -233,7 +252,7 @@ public sealed class MemoryCollector : ICollector
                                 }
                                 anomalyBases.Add(baseAddr);
 
-                                if ((p == PageExecuteRead || p == PageExecuteReadwrite) &&
+                                if (IsExecutable(p) &&
                                     suspiciousExecCount < MaxSuspiciousExecutablePerProcess)
                                 {
                                     suspiciousExecCount++;
@@ -263,12 +282,12 @@ public sealed class MemoryCollector : ICollector
                     }
 
                     // Practical triage heuristic: executable private region with PE/shell stub bytes.
-                    if ((p == PageExecuteRead || p == PageExecuteReadwrite) &&
+                    if (IsExecutable(p) &&
                         suspiciousExecCount < MaxSuspiciousExecutablePerProcess &&
-                        regionSize >= HeaderProbeBytes)
+                        regionSize >= HeaderProbeBytes && IsReadable(p))
                     {
                         var probe = new byte[HeaderProbeBytes];
-                        if (Native.ReadProcessMemory(hProc, baseAddr, probe, HeaderProbeBytes, out uint headerRead) && headerRead >= 16)
+                        if (Native.ReadProcessMemory(hProc, baseAddr, probe, (nuint)HeaderProbeBytes, out nuint headerRead) && headerRead >= 16)
                         {
                             bool hasMz = probe[0] == 0x4D && probe[1] == 0x5A; // "MZ"
                             bool hasShellStub =
@@ -382,8 +401,30 @@ public sealed class MemoryCollector : ICollector
 
     private static string ProtectionToString(uint protect)
     {
-        return protect == PageExecuteRead ? "RX" : protect == PageExecuteReadwrite ? "RWX" : "OTHER";
+        var text = (protect & PageBaseMask) switch
+        {
+            PageExecute => "X",
+            PageExecuteRead => "RX",
+            PageExecuteReadwrite => "RWX",
+            PageExecuteWritecopy => "WCX",
+            _ => "OTHER",
+        };
+        return (protect & PageGuard) != 0 ? text + "+GUARD" : text;
     }
+
+    private static bool IsExecutable(uint protect) =>
+        (protect & PageBaseMask) is PageExecute or PageExecuteRead or PageExecuteReadwrite or PageExecuteWritecopy;
+
+    private static bool IsWritableExecutable(uint protect) =>
+        (protect & PageBaseMask) is PageExecuteReadwrite or PageExecuteWritecopy;
+
+    /// <summary>
+    /// Skip reads of guard / no-access pages: they fail anyway, and touching guard pages is intrusive.
+    /// Execute-only (PAGE_EXECUTE) regions are still read: ReadProcessMemory succeeds on them on x86/x64, and an
+    /// implant flipping its region to PAGE_EXECUTE must not escape the entropy / header checks.
+    /// </summary>
+    private static bool IsReadable(uint protect) =>
+        (protect & PageGuard) == 0 && (protect & PageBaseMask) != PageNoAccess;
 
     private static double ComputeEntropy(ReadOnlySpan<byte> buf)
     {
@@ -472,13 +513,17 @@ public sealed class MemoryCollector : ICollector
         }
     }
 
+    /// <summary>
+    /// MEMORY_BASIC_INFORMATION. No explicit padding: on x64 sequential layout aligns RegionSize to 8 (inserting
+    /// the 4 bytes that hold PartitionId + padding natively), on x86 it follows AllocationProtect directly.
+    /// A hard-coded padding field was correct only on x64 and shifted every later field on x86.
+    /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     private struct MemoryBasicInformation
     {
         public IntPtr BaseAddress;
         public IntPtr AllocationBase;
         public uint AllocationProtect;
-        private readonly uint _padding;
         public UIntPtr RegionSize;
         public uint State;
         public uint Protect;
@@ -502,11 +547,11 @@ public sealed class MemoryCollector : ICollector
         public static extern bool CloseHandle(IntPtr hObject);
 
         [DllImport("kernel32.dll", SetLastError = true)]
-        public static extern UIntPtr VirtualQueryEx(IntPtr hProcess, IntPtr lpAddress, out MemoryBasicInformation lpBuffer, uint dwLength);
+        public static extern UIntPtr VirtualQueryEx(IntPtr hProcess, IntPtr lpAddress, out MemoryBasicInformation lpBuffer, nuint dwLength);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool ReadProcessMemory(IntPtr hProcess, IntPtr lpBaseAddress, byte[] lpBuffer, uint nSize, out uint lpNumberOfBytesRead);
+        public static extern bool ReadProcessMemory(IntPtr hProcess, IntPtr lpBaseAddress, byte[] lpBuffer, nuint nSize, out nuint lpNumberOfBytesRead); // SIZE_T, SIZE_T*
 
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]

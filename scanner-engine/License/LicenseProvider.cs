@@ -30,7 +30,7 @@ public static class LicenseProvider
     }
 
     /// <summary>Get current token status. Path optional; when null uses ResolveLicensePath(). Returns request id, expiry, expired flag, observation_window_sec, and collection_profile from token.</summary>
-    public static (string RequestId, string? ExpiryUtc, bool IsExpired, int ObservationWindowSec, string CollectionProfile)? GetLicenseStatus(string? licensePath = null)
+    public static (string RequestId, string? ExpiryUtc, bool IsExpired, int ObservationWindowSec, string CollectionProfile, byte[]? ManifestHmacKey)? GetLicenseStatus(string? licensePath = null)
     {
         var path = licensePath ?? ResolveLicensePath();
         if (string.IsNullOrEmpty(path)) return null;

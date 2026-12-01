@@ -8,17 +8,8 @@ namespace NineSTriage.Engine.License;
 /// <summary>VERIS-TOKEN-1: parse and Ed25519 verify. Spec: docs/LICENSE_AND_AUTH_SPEC.md §5. No path in evidence.</summary>
 public static class SignedLicenseProvider
 {
-    /// <summary>Default test/dev public key (32 bytes). Replace for production via VERIS_PUBLIC_KEY_HEX.</summary>
-    private static readonly byte[] DefaultPublicKey =
-    {
-        0xbd, 0x17, 0x92, 0xf3, 0x15, 0x60, 0x7f, 0xa2,
-        0xdd, 0xce, 0xc1, 0x7a, 0xa3, 0x35, 0x41, 0xec,
-        0x8a, 0x5b, 0x61, 0xde, 0x37, 0x31, 0x1d, 0xd5,
-        0x60, 0x5a, 0x2a, 0x5c, 0x33, 0x08, 0xeb, 0x8b
-    };
-
     /// <summary>Try to parse and verify VERIS-TOKEN-1 file. Returns request id, expiry, expired flag, observation_window_sec, and collection_profile; or null if invalid.</summary>
-    public static (string RequestId, string? ExpiryUtc, bool IsExpired, int ObservationWindowSec, string CollectionProfile)? TryParseSignedLicense(string filePath)
+    public static (string RequestId, string? ExpiryUtc, bool IsExpired, int ObservationWindowSec, string CollectionProfile, byte[]? ManifestHmacKey)? TryParseSignedLicense(string filePath)
     {
         if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return null;
         string[] lines;
@@ -39,8 +30,9 @@ public static class SignedLicenseProvider
         var sig = Base64UrlDecode(sigB64);
         if (payload == null || payload.Length == 0 || sig == null || sig.Length != 64) return null;
 
+        // No key means no licence: there is deliberately no built-in fallback key.
         var publicKey = GetLicensePublicKey();
-        if (!Ed25519Verify(publicKey, payload, sig)) return null;
+        if (publicKey is null || !Ed25519Verify(publicKey, payload, sig)) return null;
 
         string json = Encoding.UTF8.GetString(payload);
         string? requestId = null;
@@ -49,6 +41,7 @@ public static class SignedLicenseProvider
         string? format = null;
         string? collectionProfile = null;
         int observationWindowSec = 0;
+        string? manifestKeyHex = null;
         try
         {
             using var doc = JsonDocument.Parse(json);
@@ -61,39 +54,77 @@ public static class SignedLicenseProvider
             if (root.TryGetProperty("token_hash", out var h)) tokenHash = h.GetString();
             if (root.TryGetProperty("observation_window_sec", out var o)) observationWindowSec = o.GetInt32();
             if (root.TryGetProperty("collection_profile", out var cp)) collectionProfile = cp.GetString();
+            if (root.TryGetProperty("manifest_hmac_key", out var mk)) manifestKeyHex = mk.GetString();
         }
         catch { return null; }
 
         if (!string.Equals(format, "VERIS-TOKEN-1", StringComparison.Ordinal)) return null;
         if (string.IsNullOrWhiteSpace(requestId) || string.IsNullOrWhiteSpace(tokenHash) || observationWindowSec < 0) return null;
 
-        var now = DateTime.UtcNow;
-        bool isExpired = false;
-        if (!string.IsNullOrEmpty(expiryUtc) && DateTime.TryParse(expiryUtc, null, System.Globalization.DateTimeStyles.RoundtripKind, out var expiry))
-        {
-            isExpired = now >= expiry;
-        }
+        // Fail closed: a signed token without a parseable expiry is rejected rather than treated as non-expiring.
+        // DateTimeOffset keeps explicit offsets exact; a value without an offset is taken as UTC.
+        if (string.IsNullOrWhiteSpace(expiryUtc) ||
+            !DateTimeOffset.TryParse(expiryUtc, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AssumeUniversal, out var expiry))
+            return null;
+        bool isExpired = DateTimeOffset.UtcNow >= expiry;
 
         var normalizedProfile = (collectionProfile ?? "fast").Trim().ToLowerInvariant();
         if (normalizedProfile != "fast" && normalizedProfile != "observe" && normalizedProfile != "escalated")
             normalizedProfile = "fast";
 
-        return (requestId.Trim(), expiryUtc, isExpired, observationWindowSec, normalizedProfile);
+        // Per-request manifest HMAC key (inside the signed payload). Present but malformed = token rejected.
+        byte[]? manifestKey = null;
+        if (manifestKeyHex != null)
+        {
+            manifestKey = ParsePublicKeyHex(manifestKeyHex); // 64 hex chars -> 32 bytes, same format as the key parser
+            if (manifestKey is null) return null;
+        }
+
+        return (requestId.Trim(), expiryUtc, isExpired, observationWindowSec, normalizedProfile, manifestKey);
     }
 
-    private static byte[] GetLicensePublicKey()
+    /// <summary>File next to the executable that carries the licence public key in a standalone (offline) deployment package.</summary>
+    public const string PublicKeyFileName = "veris_public_key.hex";
+
+    /// <summary>
+    /// The licence public key. VERIS_PUBLIC_KEY_HEX (set by the Central launcher) wins; otherwise the
+    /// key file shipped beside the executable in an offline deployment package. Null when neither is
+    /// present or the key is malformed, so an unconfigured scanner verifies nothing.
+    /// </summary>
+    private static byte[]? GetLicensePublicKey()
     {
         var hex = Environment.GetEnvironmentVariable("VERIS_PUBLIC_KEY_HEX");
-        if (string.IsNullOrEmpty(hex) || hex.Length != 64) return DefaultPublicKey;
+        if (string.IsNullOrEmpty(hex))
+            hex = ReadPublicKeyFile();
+        return ParsePublicKeyHex(hex?.Trim());
+    }
+
+    /// <summary>64 hex characters to 32 bytes, or null (also used for the per-request manifest key).</summary>
+    internal static byte[]? ParsePublicKeyHex(string? hex)
+    {
+        if (string.IsNullOrEmpty(hex) || hex.Length != 64) return null;
         var key = new byte[32];
         for (int i = 0; i < 32; i++)
         {
             int hi = HexNibble(hex[i * 2]);
             int lo = HexNibble(hex[i * 2 + 1]);
-            if (hi < 0 || lo < 0) return DefaultPublicKey;
+            if (hi < 0 || lo < 0) return null;
             key[i] = (byte)((hi << 4) | lo);
         }
         return key;
+    }
+
+    private static string? ReadPublicKeyFile()
+    {
+        try
+        {
+            var path = Path.Combine(AppContext.BaseDirectory, PublicKeyFileName);
+            if (!File.Exists(path)) return null;
+            return File.ReadAllText(path).Trim();
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
     }
 
     private static int HexNibble(char c)
