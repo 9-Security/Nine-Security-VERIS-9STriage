@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Management;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
@@ -7,7 +9,7 @@ using NineSTriage.Engine.Evidence;
 
 namespace NineSTriage.Engine.Probes;
 
-/// <summary>Persistence collector: Run/RunOnce keys, services, scheduled tasks (TaskCache Tree), IFEO, startup folders, WMI event consumers. Aligned with C++ persistence.cpp.</summary>
+/// <summary>Persistence collector: Run/RunOnce keys, Winlogon values &amp; Notify DLLs, services, scheduled tasks (TaskCache Tree), startup folders, IFEO, per-user COM registrations, BITS jobs, and WMI event consumers.</summary>
 public sealed class PersistenceCollector : ICollector
 {
     public string Name => "persistence";
@@ -16,6 +18,11 @@ public sealed class PersistenceCollector : ICollector
     private const int MaxScheduledTaskSamples = 256;
     private const int MaxScheduledTaskFallbackSignals = 32;
     private const int MaxStartupEntries = 512; // per Startup folder; real ones hold a handful
+    private const int MaxWinlogonEntries = 8;
+    private const int MaxWinlogonNotifySubkeys = 128;
+    private const int MaxBitsJobs = 50;
+    private const int MaxBitsJobFiles = 3;
+    private const int MaxComUserClsidsPerView = 512;
 
     public CollectResult Collect(IEvidenceSink sink, long remainingMs = -1, CancellationToken cancellationToken = default)
     {
@@ -25,12 +32,19 @@ public sealed class PersistenceCollector : ICollector
         var deadline = CollectorDeadline.Start(remainingMs);
         var sections = new (string Name, Func<CollectResult> Run)[]
         {
+            // Order = cost: the few-row registry/folder sections first, then the large signature-checked inventories
+            // (services, tasks), then WMI, the per-user COM classes (many rows, each signature-checked) and BITS
+            // (activates its service). On a cold host (first run of a fresh download, Defender scanning) services +
+            // tasks can use the whole share; they must not take the cheap, high-signal sections down with them.
             ("run_keys", () => CollectRunKeys(sink, deadline, cancellationToken)),
-            ("services", () => CollectServices(sink, deadline, cancellationToken)),
-            ("scheduled_tasks", () => CollectScheduledTasks(sink, deadline, cancellationToken)),
+            ("winlogon", () => CollectWinlogon(sink, deadline, cancellationToken)),
             ("startup_folders", () => CollectStartupFolders(sink, deadline, cancellationToken)),
             ("ifeo", () => CollectIFEO(sink, deadline, cancellationToken)),
+            ("services", () => CollectServices(sink, deadline, cancellationToken)),
+            ("scheduled_tasks", () => CollectScheduledTasks(sink, deadline, cancellationToken)),
             ("wmi_event_consumers", () => CollectWmiEventConsumers(sink, deadline, cancellationToken)),
+            ("com_user_classes", () => CollectComUserClasses(sink, deadline, cancellationToken)),
+            ("bits_jobs", () => CollectBitsJobs(sink, deadline, cancellationToken)),
         };
 
         // Each section stands alone: one unreadable key (e.g. TaskCache for a non-elevated token) used to abort the
@@ -981,39 +995,732 @@ public sealed class PersistenceCollector : ICollector
         return PartialOrOk(partial, "startup_folders_incomplete", deadline);
     }
 
+    private static readonly string[] WinlogonValueNames = { "Shell", "Userinit", "Taskman", "AppSetup" };
+    private const string WinlogonSubKey = @"Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
+    private const string WinlogonWowSubKey = @"Software\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Winlogon";
+    private const string WinlogonNotifySubKey = @"Software\Microsoft\Windows NT\CurrentVersion\Winlogon\Notify";
+
+    private static CollectResult CollectWinlogon(IEvidenceSink sink, CollectorDeadline deadline, CancellationToken ct)
+    {
+        var keys = new[]
+        {
+            (Registry.LocalMachine, WinlogonSubKey, "HKLM\\...\\Winlogon", true),
+            (Registry.LocalMachine, WinlogonWowSubKey, "HKLM\\...\\WOW6432Node\\Winlogon", true),
+            (Registry.CurrentUser, WinlogonSubKey, "HKCU\\...\\Winlogon", false),
+        };
+        bool partial = false;
+        int seq = 0;
+
+        foreach (var (hive, subKey, keyDisplay, isHklm) in keys)
+        {
+            if (deadline.IsNear(50)) { partial = true; break; }
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                using var key = hive.OpenSubKey(subKey, false);
+                if (key == null) continue;
+                var keyWriteUtc = TryGetKeyLastWriteUtc(key);
+                foreach (var valueName in WinlogonValueNames)
+                {
+                    if (deadline.IsNear(50)) { partial = true; break; }
+                    ct.ThrowIfCancellationRequested();
+                    var raw = key.GetValue(valueName)?.ToString();
+                    if (string.IsNullOrWhiteSpace(raw)) continue;
+
+                    var matchesDefault = IsWinlogonWindowsDefault(isHklm, valueName, raw);
+                    var details = new Dictionary<string, object?>
+                    {
+                        ["persistence_type"] = "winlogon",
+                        ["key"] = keyDisplay,
+                        ["value_name"] = valueName,
+                        ["value_data"] = ProcessCollector.TruncateForEvidence(raw, 512),
+                        ["matches_windows_default"] = matchesDefault,
+                    };
+                    if (keyWriteUtc != null)
+                        details["last_write_time_utc"] = keyWriteUtc;
+
+                    var entries = SplitWinlogonEntries(raw);
+                    if (entries.Count > 0)
+                    {
+                        AddCommandLineImageDetails(details, entries[0]);
+                        if (entries.Count > 1)
+                        {
+                            var entryList = new List<Dictionary<string, object?>>();
+                            foreach (var part in entries.Take(MaxWinlogonEntries))
+                            {
+                                var item = new Dictionary<string, object?>
+                                {
+                                    ["command_line"] = ProcessCollector.TruncateForEvidence(part, 256),
+                                };
+                                var resolved = ImagePathResolver.Resolve(part);
+                                if (!string.IsNullOrWhiteSpace(resolved.ExecutablePath))
+                                    item["image_path"] = ProcessCollector.TruncateForEvidence(resolved.ExecutablePath, 256);
+                                entryList.Add(item);
+                            }
+                            details["entries"] = entryList;
+                        }
+                    }
+
+                    seq++;
+                    sink.AddEvidence($"EV-Winlogon-{seq}", "persistence", "registry", null, valueName, null,
+                        "winlogon_entry", details, 0.75, matchesDefault ? "low" : "medium",
+                        matchesDefault
+                            ? "Winlogon registry value matches Windows default"
+                            : "Winlogon registry value differs from Windows default", null);
+                }
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+            {
+                partial = true;
+            }
+        }
+
+        // HKLM\...\Winlogon\Notify\* subkeys with a DllName value
+        if (!deadline.IsNear(50))
+        {
+            try
+            {
+                using var notifyRoot = Registry.LocalMachine.OpenSubKey(WinlogonNotifySubKey, false);
+                if (notifyRoot != null)
+                {
+                    var subNames = notifyRoot.GetSubKeyNames();
+                    int inspected = 0;
+                    foreach (var subName in subNames)
+                    {
+                        if (deadline.IsNear(50)) { partial = true; break; }
+                        if (inspected >= MaxWinlogonNotifySubkeys) { partial = true; break; }
+                        ct.ThrowIfCancellationRequested();
+                        inspected++;
+                        try
+                        {
+                            using var sub = notifyRoot.OpenSubKey(subName, false);
+                            var dllName = sub?.GetValue("DllName")?.ToString();
+                            if (string.IsNullOrWhiteSpace(dllName)) continue;
+                            var valueName = $"Notify\\{subName}";
+                            var details = new Dictionary<string, object?>
+                            {
+                                ["persistence_type"] = "winlogon",
+                                ["key"] = "HKLM\\...\\Winlogon\\Notify",
+                                ["value_name"] = valueName,
+                                ["value_data"] = ProcessCollector.TruncateForEvidence(dllName, 512),
+                                ["matches_windows_default"] = false,
+                            };
+                            var keyWriteUtc = TryGetKeyLastWriteUtc(sub!);
+                            if (keyWriteUtc != null)
+                                details["last_write_time_utc"] = keyWriteUtc;
+                            AddCommandLineImageDetails(details, dllName);
+                            seq++;
+                            sink.AddEvidence($"EV-Winlogon-{seq}", "persistence", "registry", null, valueName, null,
+                                "winlogon_entry", details, 0.75, "medium",
+                                "Winlogon Notify DLL registration observed", null);
+                        }
+                        catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+                        {
+                            partial = true;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+            {
+                partial = true;
+            }
+        }
+        else
+        {
+            partial = true;
+        }
+
+        return PartialOrOk(partial, "winlogon_incomplete", deadline);
+    }
+
+    private static bool IsWinlogonWindowsDefault(bool isHklm, string valueName, string? valueData)
+    {
+        if (!isHklm || string.IsNullOrWhiteSpace(valueData))
+            return false;
+
+        var expanded = Environment.ExpandEnvironmentVariables(valueData.Trim()).Trim();
+        if (expanded.EndsWith(','))
+            expanded = expanded[..^1].Trim();
+        if (string.IsNullOrEmpty(expanded))
+            return false;
+
+        if (valueName.Equals("Shell", StringComparison.OrdinalIgnoreCase))
+            return expanded.Equals("explorer.exe", StringComparison.OrdinalIgnoreCase);
+
+        if (valueName.Equals("Userinit", StringComparison.OrdinalIgnoreCase))
+        {
+            var defaultUserinit = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "system32", "userinit.exe");
+            return expanded.Equals(defaultUserinit, StringComparison.OrdinalIgnoreCase)
+                || expanded.Equals(@"C:\Windows\system32\userinit.exe", StringComparison.OrdinalIgnoreCase);
+        }
+
+        return false;
+    }
+
+    private static List<string> SplitWinlogonEntries(string? valueData)
+    {
+        var result = new List<string>();
+        if (string.IsNullOrWhiteSpace(valueData))
+            return result;
+        foreach (var part in valueData.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (!string.IsNullOrWhiteSpace(part))
+                result.Add(part);
+        }
+        return result;
+    }
+
+    private static readonly string[] ComServerSubKeys = { "InprocServer32", "LocalServer32", "TreatAs" };
+
+    private static CollectResult CollectComUserClasses(IEvidenceSink sink, CollectorDeadline deadline, CancellationToken ct)
+    {
+        var views = new[]
+        {
+            (@"Software\Classes\CLSID", @"Software\Classes\CLSID", "native"),
+            (@"Software\Classes\Wow6432Node\CLSID", @"Software\Classes\Wow6432Node\CLSID", "wow64"),
+        };
+        int seq = 0;
+        string? partialReason = null;
+
+        foreach (var (hkcuRoot, hklmRoot, view) in views)
+        {
+            if (deadline.IsNear(200)) { partialReason = "time_budget"; break; }
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                using var clsidRoot = Registry.CurrentUser.OpenSubKey(hkcuRoot, false);
+                if (clsidRoot == null) continue;
+                var clsidNames = clsidRoot.GetSubKeyNames();
+                int inspected = 0;
+                foreach (var clsid in clsidNames)
+                {
+                    if (deadline.IsNear(200)) { partialReason = "time_budget"; break; }
+                    if (inspected >= MaxComUserClsidsPerView) { partialReason ??= "com_user_classes_cap"; break; }
+                    ct.ThrowIfCancellationRequested();
+                    inspected++;
+                    try
+                    {
+                        using var clsidKey = clsidRoot.OpenSubKey(clsid, false);
+                        if (clsidKey == null) continue;
+                        EmitComUserClassEntry(sink, ref seq, clsid, view, clsidKey, hklmRoot);
+                    }
+                    catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+                    {
+                        partialReason ??= "com_user_classes_unreadable";
+                    }
+                }
+                if (partialReason == "time_budget") break;
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+            {
+                partialReason ??= "com_user_classes_access_denied";
+            }
+        }
+
+        return partialReason != null ? CollectResult.Partial(partialReason) : CollectResult.Ok();
+    }
+
+    private static void EmitComUserClassEntry(IEvidenceSink sink, ref int seq, string clsid, string view, RegistryKey clsidKey, string hklmClsidRoot)
+    {
+        foreach (var serverType in ComServerSubKeys)
+        {
+            using var serverKey = clsidKey.OpenSubKey(serverType, false);
+            if (serverKey == null) continue;
+            var val = serverKey.GetValue(null)?.ToString();
+            if (string.IsNullOrWhiteSpace(val)) continue;
+
+            var shadows = TryGetMachineComClass(hklmClsidRoot, clsid, serverType, out var machineServer);
+            var details = new Dictionary<string, object?>
+            {
+                ["persistence_type"] = "com_user_class",
+                ["clsid"] = clsid,
+                ["server_type"] = serverType,
+                ["registry_view"] = view,
+                ["value_data"] = ProcessCollector.TruncateForEvidence(val, 512),
+                ["shadows_machine_class"] = shadows,
+            };
+            if (serverType == "InprocServer32")
+            {
+                var threadingModel = serverKey.GetValue("ThreadingModel")?.ToString();
+                if (!string.IsNullOrWhiteSpace(threadingModel))
+                    details["threading_model"] = ProcessCollector.TruncateForEvidence(threadingModel, 64);
+            }
+            if (shadows && !string.IsNullOrWhiteSpace(machineServer))
+                details["machine_server"] = ProcessCollector.TruncateForEvidence(machineServer, 256);
+
+            var keyWriteUtc = TryGetKeyLastWriteUtc(serverKey);
+            if (keyWriteUtc != null)
+                details["last_write_time_utc"] = keyWriteUtc;
+
+            if (serverType is "InprocServer32" or "LocalServer32")
+                AddCommandLineImageDetails(details, val);
+
+            seq++;
+            sink.AddEvidence($"EV-COM-{seq}", "persistence", "registry", null, clsid, null,
+                "com_hijack", details, shadows ? 0.8 : 0.6, shadows ? "medium" : "low",
+                shadows
+                    ? "Per-user COM class registration shadows an HKLM class"
+                    : "Per-user COM class registration observed", null);
+        }
+    }
+
+    private static bool TryGetMachineComClass(string hklmClsidRoot, string clsid, string preferredServerType, out string? machineServer)
+    {
+        machineServer = null;
+        try
+        {
+            using var machineKey = Registry.LocalMachine.OpenSubKey($"{hklmClsidRoot}\\{clsid}", false);
+            if (machineKey == null)
+                return false;
+
+            using (var preferred = machineKey.OpenSubKey(preferredServerType, false))
+            {
+                var preferredVal = preferred?.GetValue(null)?.ToString();
+                if (!string.IsNullOrWhiteSpace(preferredVal))
+                {
+                    machineServer = preferredVal;
+                    return true;
+                }
+            }
+
+            foreach (var fallbackType in ComServerSubKeys)
+            {
+                if (fallbackType == preferredServerType) continue;
+                using var sub = machineKey.OpenSubKey(fallbackType, false);
+                var subVal = sub?.GetValue(null)?.ToString();
+                if (!string.IsNullOrWhiteSpace(subVal))
+                {
+                    machineServer = subVal;
+                    return true;
+                }
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static CollectResult CollectBitsJobs(IEvidenceSink sink, CollectorDeadline deadline, CancellationToken ct)
+    {
+        if (deadline.IsNear(500))
+            return CollectResult.Partial("bits_jobs_skipped_time_budget");
+
+        object? rawManager = null;
+        BitsInterop.IEnumBackgroundCopyJobs? enumJobs = null;
+        string? partialReason = null;
+        int seq = 0;
+
+        try
+        {
+            var managerType = Type.GetTypeFromCLSID(BitsInterop.ClsidBackgroundCopyManager);
+            if (managerType == null)
+                return CollectResult.Partial("bits_unavailable");
+
+            rawManager = Activator.CreateInstance(managerType);
+            if (rawManager is not BitsInterop.IBackgroundCopyManager manager)
+                return CollectResult.Partial("bits_unavailable");
+
+            int hr = manager.EnumJobs(BitsInterop.BG_JOB_ENUM_ALL_USERS, out enumJobs);
+            if (hr == BitsInterop.E_ACCESSDENIED)
+            {
+                partialReason = "bits_all_users_denied";
+                hr = manager.EnumJobs(0, out enumJobs);
+            }
+            if (hr < 0 || enumJobs == null)
+                return CollectResult.Partial("bits_unavailable");
+
+            while (seq < MaxBitsJobs)
+            {
+                if (deadline.IsNear(100))
+                {
+                    partialReason = partialReason != null ? $"{partialReason},time_budget" : "time_budget";
+                    break;
+                }
+                ct.ThrowIfCancellationRequested();
+
+                int nextHr = enumJobs.Next(1, out var job, out uint fetched);
+                if (nextHr != 0 || fetched == 0 || job == null)
+                    break;
+
+                try
+                {
+                    EmitBitsJob(sink, ref seq, job);
+                }
+                finally
+                {
+                    BitsInterop.SafeRelease(job);
+                }
+            }
+
+            if (seq >= MaxBitsJobs && !deadline.IsNear(50))
+            {
+                int probeHr = enumJobs.Next(1, out var extraJob, out uint extraFetched);
+                if (extraJob != null)
+                    BitsInterop.SafeRelease(extraJob);
+                if (probeHr == 0 && extraFetched > 0)
+                    partialReason = partialReason != null ? $"{partialReason},bits_jobs_cap" : "bits_jobs_cap";
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return CollectResult.Partial("bits_unavailable");
+        }
+        finally
+        {
+            BitsInterop.SafeRelease(enumJobs);
+            BitsInterop.SafeRelease(rawManager);
+        }
+
+        return partialReason != null ? CollectResult.Partial(partialReason) : CollectResult.Ok();
+    }
+
+    private static void EmitBitsJob(IEvidenceSink sink, ref int seq, BitsInterop.IBackgroundCopyJob job)
+    {
+        Guid jobId = Guid.Empty;
+        job.GetId(out jobId);
+
+        string? displayName = null;
+        if (job.GetDisplayName(out var pDisplay) == 0)
+            displayName = BitsInterop.ConsumeCoTaskMemString(pDisplay);
+
+        var state = BitsInterop.BG_JOB_STATE.Queued;
+        bool hasState = job.GetState(out state) == 0;
+
+        string? owner = null;
+        if (job.GetOwner(out var pOwner) == 0)
+            owner = BitsInterop.ConsumeCoTaskMemString(pOwner);
+
+        uint notifyFlags = 0;
+        job.GetNotifyFlags(out notifyFlags);
+
+        var files = new List<Dictionary<string, object?>>();
+        BitsInterop.IEnumBackgroundCopyFiles? enumFiles = null;
+        try
+        {
+            if (job.EnumFiles(out enumFiles) == 0 && enumFiles != null)
+            {
+                while (files.Count < MaxBitsJobFiles)
+                {
+                    int fhr = enumFiles.Next(1, out var file, out uint fFetched);
+                    if (fhr != 0 || fFetched == 0 || file == null)
+                        break;
+                    try
+                    {
+                        string? remoteUrl = null;
+                        if (file.GetRemoteName(out var pRemote) == 0)
+                            remoteUrl = BitsInterop.ConsumeCoTaskMemString(pRemote);
+                        string? localName = null;
+                        if (file.GetLocalName(out var pLocal) == 0)
+                            localName = BitsInterop.ConsumeCoTaskMemString(pLocal);
+                        files.Add(new Dictionary<string, object?>
+                        {
+                            ["remote_url"] = ProcessCollector.TruncateForEvidence(remoteUrl, 256) ?? "",
+                            ["local_name"] = ProcessCollector.TruncateForEvidence(localName, 256) ?? "",
+                        });
+                    }
+                    finally
+                    {
+                        BitsInterop.SafeRelease(file);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            BitsInterop.SafeRelease(enumFiles);
+        }
+
+        string? notifyProgram = null;
+        string? notifyParams = null;
+        if (job is BitsInterop.IBackgroundCopyJob2 job2)
+        {
+            if (job2.GetNotifyCmdLine(out var pProg, out var pParams) == 0)
+            {
+                notifyProgram = BitsInterop.ConsumeCoTaskMemString(pProg);
+                notifyParams = BitsInterop.ConsumeCoTaskMemString(pParams);
+            }
+        }
+
+        var jobIdStr = jobId.ToString();
+        var targetName = !string.IsNullOrWhiteSpace(displayName)
+            ? ProcessCollector.TruncateForEvidence(displayName, 256) ?? jobIdStr
+            : jobIdStr;
+
+        var details = new Dictionary<string, object?>
+        {
+            ["persistence_type"] = "bits_job",
+            ["display_name"] = targetName,
+            ["job_id"] = jobIdStr,
+            ["state"] = hasState
+                ? (Enum.IsDefined(typeof(BitsInterop.BG_JOB_STATE), state) ? state.ToString() : $"Unknown({(int)state})")
+                : "Unknown",
+            ["notify_flags"] = notifyFlags,
+            ["files"] = files,
+        };
+        if (!string.IsNullOrWhiteSpace(owner))
+            details["owner"] = ProcessCollector.TruncateForEvidence(owner, 128);
+
+        bool hasNotifyCmd = !string.IsNullOrWhiteSpace(notifyProgram);
+        if (hasNotifyCmd)
+        {
+            details["notify_program"] = ProcessCollector.TruncateForEvidence(notifyProgram, 256);
+            if (!string.IsNullOrWhiteSpace(notifyParams))
+                details["notify_parameters"] = ProcessCollector.TruncateForEvidence(notifyParams, 256);
+
+            var prog = notifyProgram!.Trim();
+            string rawCmdLine;
+            if (string.IsNullOrWhiteSpace(notifyParams))
+                rawCmdLine = prog;
+            else
+                rawCmdLine = prog.Contains(' ') && !prog.StartsWith('"')
+                    ? $"\"{prog}\" {notifyParams.Trim()}"
+                    : $"{prog} {notifyParams.Trim()}";
+            AddCommandLineImageDetails(details, rawCmdLine);
+        }
+
+        seq++;
+        sink.AddEvidence($"EV-BITS-{seq}", "persistence", "bits_job", null, targetName, null,
+            "bits_job", details, hasNotifyCmd ? 0.85 : 0.7, hasNotifyCmd ? "medium" : "low",
+            hasNotifyCmd
+                ? "BITS job with notification command line observed"
+                : "BITS background transfer job observed", null);
+    }
+
     private static CollectResult CollectWmiEventConsumers(IEvidenceSink sink, CollectorDeadline deadline, CancellationToken ct)
     {
         if (deadline.IsNear(1000)) return CollectResult.Partial("wmi_consumers_skipped_time_budget");
         int seq = 0;
-        var queries = new[] { ("CommandLineEventConsumer", "CommandLine"), ("ActiveScriptEventConsumer", "ActiveScript") };
+        var queries = new[]
+        {
+            ("CommandLineEventConsumer", "CommandLine", "SELECT Name, CommandLineTemplate, ExecutablePath FROM CommandLineEventConsumer"),
+            ("ActiveScriptEventConsumer", "ActiveScript", "SELECT Name, ScriptingEngine, ScriptFileName, ScriptText FROM ActiveScriptEventConsumer"),
+        };
         try
         {
             var scope = new ManagementScope(@"ROOT\subscription");
             scope.Connect();
-            foreach (var (className, consumerType) in queries)
+
+            // Best-effort lookup of __FilterToConsumerBinding -> __EventFilter; failures must not drop consumer rows.
+            var bindings = TryReadWmiConsumerBindings(scope, deadline, ct);
+
+            foreach (var (className, consumerType, wql) in queries)
             {
-                if (seq >= MaxWmiConsumers) break;
+                if (seq >= MaxWmiConsumers || deadline.IsNear(200)) break;
                 ct.ThrowIfCancellationRequested();
-                using var searcher = new ManagementObjectSearcher(scope, new SelectQuery($"SELECT Name FROM {className}"));
+                using var searcher = new ManagementObjectSearcher(scope, new SelectQuery(wql));
                 using var results = searcher.Get();
                 foreach (var obj in results.Cast<ManagementBaseObject>())
                 {
-                    if (seq >= MaxWmiConsumers) break;
+                    if (seq >= MaxWmiConsumers || deadline.IsNear(100)) break;
                     ct.ThrowIfCancellationRequested();
-                    var name = obj["Name"]?.ToString();
-                    if (string.IsNullOrEmpty(name)) continue;
-                    seq++;
-                    var details = new Dictionary<string, object?> { ["consumer_type"] = consumerType, ["name"] = name };
-                    sink.AddEvidence($"EV-WMI-{seq}", "persistence", "wmi", null, name, null,
-                        "wmi_event_consumer", details, 0.8, "low",
-                        "WMI event consumer enumerated (name only, no script content)", null);
+                    using (obj)
+                    {
+                        var name = SafeWmiProperty(obj, "Name");
+                        if (string.IsNullOrEmpty(name)) continue;
+
+                        bindings.TryGetValue((className, name), out var boundFilter);
+                        var details = BuildWmiConsumerDetails(
+                            consumerType,
+                            name,
+                            SafeWmiProperty(obj, "CommandLineTemplate"),
+                            SafeWmiProperty(obj, "ExecutablePath"),
+                            SafeWmiProperty(obj, "ScriptingEngine"),
+                            SafeWmiProperty(obj, "ScriptFileName"),
+                            SafeWmiProperty(obj, "ScriptText"),
+                            boundFilter.FilterName,
+                            boundFilter.FilterQuery);
+
+                        seq++;
+                        sink.AddEvidence($"EV-WMI-{seq}", "persistence", "wmi", null, name, null,
+                            "wmi_event_consumer", details, 0.8, "low",
+                            "WMI event consumer enumerated with execution details", null);
+                    }
                 }
             }
         }
+        catch (OperationCanceledException) { throw; }
         catch (ManagementException) { return CollectResult.Partial("wmi_subscription_unavailable"); }
         catch (UnauthorizedAccessException) { return CollectResult.Partial("wmi_subscription_access_denied"); }
         catch (System.Runtime.InteropServices.COMException) { return CollectResult.Partial("wmi_subscription_unavailable"); }
+        if (deadline.IsNear(100))
+            return CollectResult.Partial("wmi_consumers_time_budget");
         return seq >= MaxWmiConsumers ? CollectResult.Partial("wmi_consumer_cap") : CollectResult.Ok();
+    }
+
+    private static string? SafeWmiProperty(ManagementBaseObject obj, string propertyName)
+    {
+        try
+        {
+            return obj[propertyName]?.ToString();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static Dictionary<(string ClassName, string ConsumerName), (string FilterName, string? FilterQuery)> TryReadWmiConsumerBindings(
+        ManagementScope scope, CollectorDeadline deadline, CancellationToken ct)
+    {
+        var result = new Dictionary<(string, string), (string, string?)>(new WmiConsumerKeyComparer());
+        if (deadline.IsNear(300))
+            return result;
+        try
+        {
+            var filterQueries = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            using (var filterSearcher = new ManagementObjectSearcher(scope, new SelectQuery("SELECT Name, Query FROM __EventFilter")))
+            using (var filterResults = filterSearcher.Get())
+            {
+                foreach (var obj in filterResults.Cast<ManagementBaseObject>())
+                {
+                    if (deadline.IsNear(300)) break;
+                    ct.ThrowIfCancellationRequested();
+                    using (obj)
+                    {
+                        var fName = SafeWmiProperty(obj, "Name");
+                        var fQuery = SafeWmiProperty(obj, "Query");
+                        if (!string.IsNullOrWhiteSpace(fName) && !string.IsNullOrWhiteSpace(fQuery))
+                            filterQueries[fName] = fQuery;
+                    }
+                }
+            }
+
+            if (deadline.IsNear(300))
+                return result;
+
+            using (var bindingSearcher = new ManagementObjectSearcher(scope, new SelectQuery("SELECT Filter, Consumer FROM __FilterToConsumerBinding")))
+            using (var bindingResults = bindingSearcher.Get())
+            {
+                foreach (var obj in bindingResults.Cast<ManagementBaseObject>())
+                {
+                    if (deadline.IsNear(300)) break;
+                    ct.ThrowIfCancellationRequested();
+                    using (obj)
+                    {
+                        var consumerRef = SafeWmiProperty(obj, "Consumer");
+                        var filterRef = SafeWmiProperty(obj, "Filter");
+                        if (!TryParseWmiObjectRef(consumerRef, out var consumerClass, out var consumerName))
+                            continue;
+                        if (!TryParseWmiObjectRef(filterRef, out _, out var filterName))
+                            continue;
+                        var key = (consumerClass, consumerName);
+                        if (!result.ContainsKey(key))
+                        {
+                            filterQueries.TryGetValue(filterName, out var query);
+                            result[key] = (filterName, query);
+                        }
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            // Best effort: binding lookup failures must not drop consumer rows.
+        }
+        return result;
+    }
+
+    private sealed class WmiConsumerKeyComparer : IEqualityComparer<(string ClassName, string ConsumerName)>
+    {
+        public bool Equals((string ClassName, string ConsumerName) x, (string ClassName, string ConsumerName) y) =>
+            string.Equals(x.ClassName, y.ClassName, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(x.ConsumerName, y.ConsumerName, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((string ClassName, string ConsumerName) obj) =>
+            HashCode.Combine(
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.ClassName),
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.ConsumerName));
+    }
+
+    /// <summary>Parses a WMI object path like <c>CommandLineEventConsumer.Name="Evil"</c> into class and Name.</summary>
+    private static bool TryParseWmiObjectRef(string? wmiRef, out string className, out string objectName)
+    {
+        className = "";
+        objectName = "";
+        if (string.IsNullOrWhiteSpace(wmiRef))
+            return false;
+        var span = wmiRef.AsSpan().Trim();
+        // Strip optional "\\HOST\ROOT\namespace:" prefix without cutting colons inside Name="...".
+        int eq = span.IndexOf('=');
+        int colon = eq > 0 ? span[..eq].LastIndexOf(':') : -1;
+        if (colon >= 0)
+            span = span[(colon + 1)..];
+        int dot = span.IndexOf('.');
+        if (dot <= 0)
+            return false;
+        className = span[..dot].ToString();
+        var rest = span[(dot + 1)..];
+        int nameEq = rest.IndexOf("Name=", StringComparison.OrdinalIgnoreCase);
+        if (nameEq < 0)
+            return false;
+        var val = rest[(nameEq + 5)..].Trim();
+        if (val.Length >= 2 && val[0] == '"' && val[^1] == '"')
+        {
+            val = val[1..^1];
+            objectName = val.ToString().Replace("\\\"", "\"").Replace("\\\\", "\\");
+            return !string.IsNullOrEmpty(objectName);
+        }
+        objectName = val.ToString();
+        return !string.IsNullOrEmpty(objectName);
+    }
+
+    private static Dictionary<string, object?> BuildWmiConsumerDetails(
+        string consumerType,
+        string name,
+        string? commandLineTemplate,
+        string? executablePath,
+        string? scriptingEngine,
+        string? scriptFileName,
+        string? scriptText,
+        string? filterName,
+        string? filterQuery)
+    {
+        var details = new Dictionary<string, object?>
+        {
+            ["consumer_type"] = consumerType,
+            ["name"] = name,
+        };
+
+        if (consumerType.Equals("CommandLine", StringComparison.OrdinalIgnoreCase))
+        {
+            var cmdSource = !string.IsNullOrWhiteSpace(commandLineTemplate) ? commandLineTemplate : executablePath;
+            if (!string.IsNullOrWhiteSpace(cmdSource))
+                AddCommandLineImageDetails(details, cmdSource);
+        }
+        else if (consumerType.Equals("ActiveScript", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!string.IsNullOrWhiteSpace(scriptingEngine))
+                details["scripting_engine"] = ProcessCollector.TruncateForEvidence(scriptingEngine, 64);
+            if (!string.IsNullOrWhiteSpace(scriptFileName))
+            {
+                details["script_file_name"] = ProcessCollector.TruncateForEvidence(scriptFileName, 256);
+                AddCommandLineImageDetails(details, scriptFileName);
+            }
+            if (!string.IsNullOrEmpty(scriptText))
+            {
+                details["script_text_length"] = scriptText.Length;
+                details["script_text_sha256"] = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(scriptText))).ToLowerInvariant();
+                details["script_text_head"] = ProcessCollector.TruncateForEvidence(scriptText, 256);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(filterName))
+            details["filter_name"] = ProcessCollector.TruncateForEvidence(filterName, 128);
+        if (!string.IsNullOrWhiteSpace(filterQuery))
+            details["filter_query"] = ProcessCollector.TruncateForEvidence(filterQuery, 256);
+
+        return details;
     }
 
     private static string? FileTimeToUtcString(long fileTime)

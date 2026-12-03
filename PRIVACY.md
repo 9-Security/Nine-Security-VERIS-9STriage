@@ -14,6 +14,8 @@ Even without collecting file contents or browser history, evidence packages may 
 - service names
 - scheduled task commands
 - registry persistence values
+- download URLs and local file names of Background Intelligent Transfer Service (BITS) jobs
+- the first 256 characters of WMI script consumer text (with its length and SHA-256), and WMI event filter queries
 - executable hashes
 - host names from the Windows DNS client cache (names this computer resolved recently; not linked to a process)
 

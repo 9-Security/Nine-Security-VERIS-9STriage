@@ -67,9 +67,14 @@ The scanner records memory metadata and bounded samples needed to compute entrop
 - scheduled task inventory and task action metadata (all actions are checked; up to 8 executable actions per task are recorded)
 - Image File Execution Options entries (Debugger, VerifierDlls, GlobalFlag and SilentProcessExit monitor process)
 - startup folder entries
-- WMI event subscription metadata
+- Winlogon `Shell`, `Userinit`, `Taskman` and `AppSetup` values (machine and current-user keys) and `Winlogon\Notify` DLL registrations, with a flag for whether each value equals the Windows default
+- WMI event subscriptions: consumer name and type; the command line or executable a CommandLineEventConsumer runs; for an ActiveScriptEventConsumer the scripting engine, script file name, script length, SHA-256 of the script text and its first 256 characters; and the name and WQL query of the bound event filter
+- per-user COM class registrations (`HKCU\Software\Classes\CLSID`, native and WOW64 views, up to 512 per view): CLSID, server type (`InprocServer32`, `LocalServer32` or `TreatAs`), server path, threading model, and whether the registration overrides a machine-wide class with the same CLSID
+- Background Intelligent Transfer Service (BITS) jobs (up to 50): display name, job ID, state, owner SID, notification flags, the notification command line if one is set, and up to 3 files per job (remote URL and local file name, each truncated to 256 characters)
 - driver and minifilter inventory metadata
 - executable path, command line, publisher, hash, and signature metadata for persistence targets when available
+
+Enumerating BITS jobs uses the BITS COM API; if the BITS service is idle, Windows starts it for the call. WMI subscriptions, per-user COM classes and BITS jobs are read last, so a scan that runs short of time may omit them (the evidence records which sections were cut short).
 
 ## Artefact And Integrity Metadata
 
@@ -121,4 +126,4 @@ The token's profile sets one wall-clock budget for collection and observation to
 
 ## Important Note
 
-Evidence metadata can still be sensitive. Command lines, usernames, paths, remote addresses, resolved host names, and persistence commands may reveal operational details. Only run the scanner on systems where you are authorized to collect endpoint triage metadata.
+Evidence metadata can still be sensitive. Command lines, usernames, paths, remote addresses, resolved host names, persistence commands, BITS download URLs, and the beginning of WMI script text may reveal operational details. Only run the scanner on systems where you are authorized to collect endpoint triage metadata.
