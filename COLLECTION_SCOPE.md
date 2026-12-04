@@ -80,6 +80,11 @@ Enumerating BITS jobs uses the BITS COM API; if the BITS service is idle, Window
 
 9STriage may collect selected forensic artefact metadata and integrity indicators, including bounded event log indicators (log service and audit-log events such as 104, 1100, 1102 and 4719), prefetch or recent execution metadata, hosts file indicators, and basic system binary integrity metadata.
 
+It also records:
+
+- Named pipe names: the names under `\\.\pipe\` (at most 2,000; counting stops at 20,000). Only names are recorded; no pipe is opened and nothing is read from or written to any pipe.
+- Known mutex names: whether any name on a short built-in list exists on the host. The list (`scanner-engine/Probes/KnownMutexList.cs`, version 1.1.0) holds mutex names that public malware analyses report (WannaCry, Poison Ivy, Remcos), each with its source, plus one lab self-test name. Each name is checked read-only with `OpenMutexW` in the global namespace, the scanner's own session and the other log-on sessions; the scanner never creates a mutex and never lists the handles of other processes. Only names on the list can be reported.
+
 ## Consistency Metadata
 
 To spot processes hidden from one view, 9STriage compares the process lists from three sources (Toolhelp, WMI and `tasklist`) and checks whether socket owners appear in them. It records the counts and differences.

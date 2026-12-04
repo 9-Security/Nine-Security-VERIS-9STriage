@@ -18,6 +18,7 @@ Even without collecting file contents or browser history, evidence packages may 
 - the first 256 characters of WMI script consumer text (with its length and SHA-256), and WMI event filter queries
 - executable hashes
 - host names from the Windows DNS client cache (names this computer resolved recently; not linked to a process)
+- named pipe names (names only; pipes are not opened or read), which can include product, user or session identifiers chosen by the software that created them
 
 ## Where The Package Goes
 
@@ -48,6 +49,12 @@ entries) against known command-and-control indicators. One check runs against a 
 so nothing leaves it. A second check sends those addresses, domain names and the hashes of the most suspicious
 executables to Nine-Security's own threat-intelligence service, threat-pulse, which runs on Cloudflare Workers
 and does not log or store the values it is asked about. File contents never leave the endpoint.
+
+### Tool Name, Named Pipe And Mutex Checks
+
+Central compares program and autostart file names with a list of known attack and administration tool names,
+and named pipe and mutex names with known implant names. Both lists are inside Central; these names are not
+sent to any other service for this check.
 
 See also the Nine-Security Privacy Policy: https://nine-security.com/privacy.html
 

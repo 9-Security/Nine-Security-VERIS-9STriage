@@ -13,9 +13,16 @@ public sealed class ArtefactCollector : ICollector
     private const int MaxPrefetchEvidence = 50;
     private const int MaxRecentExecutableEvidence = 30;
     private const long RecentExecutableWindowSeconds = 24 * 60 * 60; // 24h
+    internal const int MaxNamedPipes = 2000;
+    private const int MaxNamedPipeCountScan = 20_000;
 
     private const int EventlogSequentialRead = 0x0004;
     private const int EventlogForwardsRead = 0x0008;
+    private const uint SynchronizeAccess = 0x00100000;
+    private const int ErrorFileNotFound = 2;
+    private const int ErrorAccessDenied = 5;
+    private const int ErrorNoMoreFiles = 18;
+    private static readonly IntPtr InvalidHandleValue = new(-1);
 
     public CollectResult Collect(IEvidenceSink sink, long remainingMs = -1, CancellationToken cancellationToken = default)
     {
@@ -26,6 +33,16 @@ public sealed class ArtefactCollector : ICollector
 
         try
         {
+            // Order by cost: named pipes and known mutexes are sub-10ms read-only probes,
+            // so run them before Prefetch/EventLog which can consume the remaining budget.
+            if (deadline.IsNear()) return CollectResult.Partial("time_budget");
+            var rPipes = CollectNamedPipes(sink, deadline, cancellationToken);
+            if (rPipes.Status == CollectStatus.Fail) return rPipes;
+
+            if (deadline.IsNear()) return CollectResult.Partial("time_budget");
+            var rMutexes = CollectKnownMutexes(sink, deadline, cancellationToken);
+            if (rMutexes.Status == CollectStatus.Fail) return rMutexes;
+
             if (deadline.IsNear()) return CollectResult.Partial("time_budget");
             var r1 = CollectPrefetchSnapshot(sink, deadline, cancellationToken);
             if (r1.Status == CollectStatus.Fail) return r1;
@@ -42,16 +59,256 @@ public sealed class ArtefactCollector : ICollector
             var r4 = CollectRecentExecutables(sink, deadline, cancellationToken);
             if (r4.Status == CollectStatus.Fail) return r4;
 
-            var partials = new[] { r1, r2, r3, r4 }.Where(r => r.Status == CollectStatus.Partial).ToList();
+            var partials = new[] { rPipes, rMutexes, r1, r2, r3, r4 }.Where(r => r.Status == CollectStatus.Partial).ToList();
             if (partials.Count == 0)
                 return CollectResult.Ok();
             var reasons = partials.Select(r => r.Message).Where(m => !string.IsNullOrWhiteSpace(m)).ToList();
             return CollectResult.Partial(reasons.Count > 0 ? string.Join("; ", reasons) : null);
         }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             return CollectResult.Fail(ex.Message, "unknown");
         }
+    }
+
+    /// <summary>
+    /// Enumerates \\.\pipe\* via FindFirstFileW/FindNextFileW (names only, never opens a pipe).
+    /// Emits exactly one named_pipe_inventory item on success; omits and returns Partial on enumeration failure.
+    /// </summary>
+    internal static CollectResult CollectNamedPipes(IEvidenceSink sink, CollectorDeadline deadline, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var pipeNames = new List<string>(256);
+        int totalSeen = 0;
+        bool truncated = false;
+        string? partialReason = null;
+
+        IntPtr hFind = Native.FindFirstFileW(@"\\.\pipe\*", out var findData);
+        if (hFind == InvalidHandleValue)
+        {
+            int err = Marshal.GetLastWin32Error();
+            if (err is ErrorFileNotFound or ErrorNoMoreFiles)
+            {
+                EmitNamedPipeInventory(sink, pipeNames, 0, false);
+                return CollectResult.Ok();
+            }
+            if (err == ErrorAccessDenied)
+                return CollectResult.Partial("named_pipe_access_denied");
+            return CollectResult.Partial($"named_pipe_enum_failed_win32_{err}");
+        }
+
+        bool stoppedEarly = false;
+        try
+        {
+            do
+            {
+                ct.ThrowIfCancellationRequested();
+                if (deadline.IsNear(50))
+                {
+                    truncated = true;
+                    partialReason = "time_budget";
+                    stoppedEarly = true;
+                    break;
+                }
+
+                var name = findData.cFileName;
+                if (!string.IsNullOrEmpty(name) && name != "." && name != "..")
+                {
+                    totalSeen++;
+                    if (pipeNames.Count < MaxNamedPipes)
+                    {
+                        pipeNames.Add(name);
+                    }
+                    else
+                    {
+                        // The cap is a size bound, not missing coverage: truncated=true says so without marking the collector partial.
+                        truncated = true;
+                        if (totalSeen >= MaxNamedPipeCountScan)
+                        {
+                            stoppedEarly = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            while (Native.FindNextFileW(hFind, out findData));
+
+            // FindNextFileW returning false is the end of the list only with ERROR_NO_MORE_FILES; any other error
+            // means the inventory is incomplete and must say so.
+            if (!stoppedEarly)
+            {
+                int nextErr = Marshal.GetLastWin32Error();
+                if (nextErr != ErrorNoMoreFiles)
+                {
+                    truncated = true;
+                    partialReason = $"named_pipe_enum_failed_win32_{nextErr}";
+                }
+            }
+        }
+        finally
+        {
+            Native.FindClose(hFind);
+        }
+
+        EmitNamedPipeInventory(sink, pipeNames, totalSeen, truncated);
+        return partialReason != null ? CollectResult.Partial(partialReason) : CollectResult.Ok();
+    }
+
+    private static void EmitNamedPipeInventory(IEvidenceSink sink, List<string> pipeNames, int totalSeen, bool truncated)
+    {
+        var details = new Dictionary<string, object?>
+        {
+            ["pipe_names"] = pipeNames,
+            ["total_count"] = totalSeen,
+            ["truncated"] = truncated,
+        };
+        sink.AddEvidence(
+            "EV-A-Pipes-1",
+            "artefact",
+            "named_pipe_inventory",
+            null,
+            "named_pipes",
+            null,
+            "named_pipe_inventory",
+            details,
+            0.9,
+            "low",
+            "Bounded inventory of active Windows named pipe names (names only; no pipe opened or read).",
+            null);
+    }
+
+    /// <summary>
+    /// Probes the embedded known-mutex list read-only via OpenMutexW(SYNCHRONIZE, FALSE, ...) in Global\, then Local\
+    /// (the scanner's own session), then Session\&lt;id&gt;\ of every other logon session. Malware usually creates an
+    /// unprefixed (session-local) mutex in the infected user's session; a scanner running as SYSTEM in session 0 or as
+    /// another admin over RDP would not see it through Local\. Session-local hits are reported as namespace "Local".
+    /// Never creates a mutex and never enumerates system handles.
+    /// </summary>
+    internal static CollectResult CollectKnownMutexes(IEvidenceSink sink, CollectorDeadline deadline, CancellationToken ct) =>
+        CollectKnownMutexes(sink, KnownMutexList.Entries, KnownMutexList.ListVersion, deadline, ct);
+
+    internal static CollectResult CollectKnownMutexes(
+        IEvidenceSink sink,
+        IReadOnlyList<KnownMutexList.Entry> entries,
+        string listVersion,
+        CollectorDeadline deadline,
+        CancellationToken ct)
+    {
+        int limit = Math.Min(entries.Count, KnownMutexList.MaxEntries);
+        int seq = 0;
+        IReadOnlyList<int> otherSessions = OtherSessionIds();
+        for (int i = 0; i < limit; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (deadline.IsNear(50))
+                return CollectResult.Partial("time_budget");
+
+            var entry = entries[i];
+            if (string.IsNullOrWhiteSpace(entry.Name))
+                continue;
+
+            string? matchedNamespace = null;
+            if (MutexExists("Global\\" + entry.Name))
+                matchedNamespace = "Global";
+            else if (MutexExists("Local\\" + entry.Name))
+                matchedNamespace = "Local";
+            else
+            {
+                foreach (int sessionId in otherSessions)
+                {
+                    if (MutexExists($"Session\\{sessionId}\\{entry.Name}"))
+                    {
+                        matchedNamespace = "Local";
+                        break;
+                    }
+                }
+            }
+
+            if (matchedNamespace == null)
+                continue;
+
+            seq++;
+            bool isSelfTest = string.Equals(entry.Family, "veris_selftest", StringComparison.OrdinalIgnoreCase);
+            var details = new Dictionary<string, object?>
+            {
+                ["mutex_name"] = entry.Name,
+                ["namespace"] = matchedNamespace,
+                ["family"] = entry.Family,
+                ["list_version"] = listVersion,
+            };
+            sink.AddEvidence(
+                $"EV-A-Mutex-{seq}",
+                "artefact",
+                "mutex",
+                null,
+                entry.Name,
+                null,
+                "known_mutex_present",
+                details,
+                0.95,
+                isSelfTest ? "low" : "high",
+                isSelfTest
+                    ? "Built-in VERIS self-test mutex observed (lab verification only; not malware)."
+                    : "Known indicator mutex name observed via read-only OpenMutexW probe.",
+                null);
+        }
+
+        return CollectResult.Ok();
+    }
+
+    private const int MaxProbedSessions = 64;
+
+    /// <summary>Logon session ids other than the scanner's own (bounded). Empty when they cannot be listed.</summary>
+    private static IReadOnlyList<int> OtherSessionIds()
+    {
+        var ids = new List<int>();
+        int own;
+        try
+        {
+            own = System.Diagnostics.Process.GetCurrentProcess().SessionId;
+        }
+        catch (InvalidOperationException)
+        {
+            own = -1;
+        }
+        IntPtr info = IntPtr.Zero;
+        try
+        {
+            if (!Native.WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out info, out int count) || info == IntPtr.Zero)
+                return ids;
+            int size = Marshal.SizeOf<Native.WTS_SESSION_INFOW>();
+            for (int i = 0; i < count && ids.Count < MaxProbedSessions; i++)
+            {
+                var s = Marshal.PtrToStructure<Native.WTS_SESSION_INFOW>(info + i * size);
+                if (s.SessionId != own && s.SessionId != 65536)  // 65536: the RDP listener, not a logon session
+                    ids.Add(s.SessionId);
+            }
+        }
+        catch (DllNotFoundException)
+        {
+            // wtsapi32 missing (Server Core variants): own session and Global\ are still probed.
+        }
+        finally
+        {
+            if (info != IntPtr.Zero)
+                Native.WTSFreeMemory(info);
+        }
+        return ids;
+    }
+
+    private static bool MutexExists(string fullName)
+    {
+        IntPtr h = Native.OpenMutexW(SynchronizeAccess, false, fullName);
+        if (h != IntPtr.Zero)
+        {
+            Native.CloseHandle(h);
+            return true;
+        }
+        return Marshal.GetLastWin32Error() == ErrorAccessDenied;
     }
 
     private static IEnumerable<string> NewestFirst(string dir, string pattern)
@@ -360,8 +617,58 @@ public sealed class ArtefactCollector : ICollector
         return partialReason != null ? CollectResult.Partial(partialReason) : CollectResult.Ok();
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WIN32_FIND_DATAW
+    {
+        public uint dwFileAttributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastAccessTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastWriteTime;
+        public uint nFileSizeHigh;
+        public uint nFileSizeLow;
+        public uint dwReserved0;
+        public uint dwReserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string cFileName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+        public string cAlternateFileName;
+    }
+
     private static class Native
     {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct WTS_SESSION_INFOW
+        {
+            public int SessionId;
+            public IntPtr pWinStationName;
+            public int State;
+        }
+
+        [DllImport("wtsapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool WTSEnumerateSessionsW(IntPtr hServer, int reserved, int version, out IntPtr ppSessionInfo, out int pCount);
+
+        [DllImport("wtsapi32.dll")]
+        public static extern void WTSFreeMemory(IntPtr pMemory);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        public static extern IntPtr FindFirstFileW(string lpFileName, out WIN32_FIND_DATAW lpFindFileData);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool FindNextFileW(IntPtr hFindFile, out WIN32_FIND_DATAW lpFindFileData);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool FindClose(IntPtr hFindFile);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        public static extern IntPtr OpenMutexW(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, string lpName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool CloseHandle(IntPtr hObject);
+
         [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         public static extern IntPtr OpenEventLogW(IntPtr lpUNCServerName, string lpSourceName);
 
